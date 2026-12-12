@@ -8,7 +8,7 @@ launches a worker, resets credits, switches accounts or retries.
 
 This is not read-only. With a refresher, fresh_snapshot may make Orca fetch every
 account's usage (see below) and writes numbers-and-digests state files under
-routing_state_dir(): usage-refresh.json, last-good-usage.json; a plan or start may
+routing_state_dir(): usage-refresh.json, last-good-usage.json, agy-quota.json; a plan or start may
 also write restore-reminder.json. Without a refresher (--preview, status) it only reads.
 
 Codex only: Orca's numbers can lag by tens of minutes while Codex session logs
@@ -40,7 +40,7 @@ import stat
 import subprocess
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 ORCA_ACCOUNT_CMD = ['/usr/local/bin/orca', 'account', 'list', '--json']
@@ -54,6 +54,8 @@ def load_config(root):
     except FileNotFoundError:
         text = (root / 'routes.example.json').read_text()
     return json.loads(text)
+
+
 WINDOWS = ('session', 'weekly')
 # Independently reported model-specific limits within a pool's weekly window.
 CAP_WINDOWS = ('fableWeekly',)
@@ -74,10 +76,138 @@ REMINDER_LOCK = 'restore-reminder.lock'
 SAME_WINDOW_MS = 10 * 60000
 # Orca failures that say nothing about the account itself. Sign-in and plan problems stay closed.
 TRANSIENT_FAILURES = ('rate-limited', 'server', 'network', 'usage-unavailable')
+AGY_DEFAULT_GROUP = 'Gemini Models'
+AGY_CLAUDE_GROUP = 'Claude and GPT models'
+AGY_KNOWN_GROUPS = (AGY_DEFAULT_GROUP, AGY_CLAUDE_GROUP)
+# Bump whenever agy-quota.json parsing semantics change so stale pre-fix caches expire immediately.
+AGY_CACHE_VERSION = 2
+POOL_LABELS = {
+    'antigravity': 'Antigravity Gemini 组',
+    'antigravity:' + AGY_CLAUDE_GROUP: 'Antigravity Claude 组',
+}
+WINDOW_LABELS = {'session': '5 小时额度', 'weekly': '周额度'}
+FALLBACK_ROLES = ('alternate2', 'alternate3')
+CHAIN_ROLES = ('primary', 'alternate') + FALLBACK_ROLES
+PROFILE_ROLES = CHAIN_ROLES + ('escalation',)
+# score: primary and alternate compete on quota score (default). fallback_only: the alternate runs only when
+# the primary cannot be picked automatically (2026-12-03, Claude cascade "满了才降级").
+ALTERNATE_MODES = ('score', 'fallback_only')
 
 
 class PolicyError(ValueError):
     pass
+
+
+def provider_key_for(profile, pol):
+    """Snapshot provider key for a profile. Non-default Antigravity quota groups get their own pool key."""
+    agent = profile.get('agent') if isinstance(profile, dict) else None
+    base = pol['provider_keys'].get(agent)
+    if base == 'antigravity':
+        group = profile.get('quota_group')
+        if isinstance(group, str) and group and group != AGY_DEFAULT_GROUP:
+            return 'antigravity:' + group
+    return base
+
+
+def _is_agy_provider_key(key):
+    return key == 'antigravity' or (isinstance(key, str) and key.startswith('antigravity:'))
+
+
+def _agy_group_for_key(key):
+    if key == 'antigravity':
+        return AGY_DEFAULT_GROUP
+    if isinstance(key, str) and key.startswith('antigravity:'):
+        return key.split(':', 1)[1]
+    return None
+
+
+def task_rule(config, kind, now):
+    """Return the effective rule and its optional plan notice at a single routing instant."""
+    rule = config['tasks'][kind]
+    if 'temporary_chain' not in rule:
+        return rule, None
+    temporary = rule['temporary_chain']
+    field = 'tasks.%s.temporary_chain' % kind
+    if not isinstance(temporary, dict):
+        raise PolicyError('%s 必须是对象。' % field)
+    unknown = temporary.keys() - {*PROFILE_ROLES, 'alternate_mode', 'until', 'reason'}
+    if unknown:
+        raise PolicyError('%s 包含未知键：%s。' % (field, '、'.join(sorted(unknown))))
+    until = temporary.get('until')
+    try:
+        if not isinstance(until, str) or 'T' not in until:
+            raise ValueError
+        deadline = datetime.fromisoformat(until[:-1] + '+00:00' if until.endswith('Z') else until)
+        if deadline.utcoffset() is None:
+            raise ValueError
+        deadline = deadline.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        raise PolicyError('%s.until 必须是带时区的 ISO 时间。' % field) from None
+    active = now < deadline.timestamp()
+    utc = deadline.isoformat().replace('+00:00', 'Z')
+    reason = temporary.get('reason')
+    if 'reason' in temporary and not isinstance(reason, str):
+        raise PolicyError('%s.reason 必须是字符串。' % field)
+    notice = dict(active=active, until=utc, reason=reason)
+    if not active:
+        return rule, dict(notice, message='临时链已过期，可以清理。')
+    overrides = {key: temporary[key] for key in (*PROFILE_ROLES, 'alternate_mode') if key in temporary}
+    return dict(rule, **overrides), notice
+
+
+def validate_trial_profiles(config, *, now=None):
+    now = time.time() if now is None else now
+    for kind in config['tasks']:
+        rule, temporary = task_rule(config, kind, now)
+        active = temporary is not None and temporary['active']
+        mode = rule.get('alternate_mode', 'score')
+        if mode not in ALTERNATE_MODES:
+            field = 'tasks.%s.%salternate_mode' % (kind, 'temporary_chain.' if active else '')
+            raise PolicyError('%s 只能是 %s，当前为 %r。' % (field, ' 或 '.join(ALTERNATE_MODES), mode))
+        if active:
+            seen = []
+            validated_roles = PROFILE_ROLES
+        else:
+            seen = [rule['primary'], rule['alternate'], rule.get('escalation')]
+            validated_roles = FALLBACK_ROLES
+        for role in validated_roles:
+            if role not in rule or (active and rule[role] is None):
+                continue
+            name = rule[role]
+            field = 'tasks.%s.%s%s' % (kind, 'temporary_chain.' if active else '', role)
+            if not isinstance(name, str) or name not in config['models']:
+                raise PolicyError('%s 引用了未登记档位 %r。' % (field, name))
+            if active and not config['models'][name].get('enabled'):
+                raise PolicyError('%s 引用了已禁用档位 %s。' % (field, name))
+            if name in seen:
+                raise PolicyError('%s 的 %s 与其他候选档位重复。' % (field, name))
+            seen.append(name)
+        trials = rule.get('trial_profiles', [])
+        field = 'tasks.%s.trial_profiles' % kind
+        if not isinstance(trials, list):
+            raise PolicyError('%s 必须是档位名列表。' % field)
+        for name in trials:
+            if not isinstance(name, str) or name not in config['models']:
+                raise PolicyError('%s 引用了未登记档位 %r。' % (field, name))
+            if name in seen:
+                raise PolicyError('%s 的 %s 与 primary/alternate/alternate2/alternate3/escalation 重复。' % (field, name))
+
+
+def explicit_profile_role(rule, kind, name, base_rule=None):
+    for role in PROFILE_ROLES:
+        if name == rule.get(role):
+            return role
+    trials = rule.get('trial_profiles', [])
+    if name in trials:
+        return 'trial'
+    if base_rule:
+        for role in PROFILE_ROLES:
+            if name == base_rule.get(role):
+                return role
+    base = ('；过渡期仍接受原链档位 %s'
+            % '、'.join(base_rule[role] for role in PROFILE_ROLES if base_rule.get(role))) if base_rule else ''
+    raise ValueError('--profile 只能是任务 %s 的 primary(%s)、alternate(%s)、alternate2(%s)、alternate3(%s)、escalation(%s) 或 trial_profiles(%s)%s。'
+                     % (kind, *(rule.get(role) for role in PROFILE_ROLES), '、'.join(trials) or '无', base))
 
 
 def _num(value):
@@ -109,7 +239,8 @@ def validate_policy(policy):
         raise PolicyError('quota_policy.source.timeout_seconds 需在 (0,120]。')
     out = dict(
         enabled=bool(policy.get('enabled', True)),
-        command=list(command), timeout=timeout,
+        command=list(command),
+        timeout=timeout,
         max_bytes=int(_nonneg(src.get('max_output_bytes', 2097152), 'source.max_output_bytes')),
         stale=_nonneg(policy.get('stale_after_seconds'), 'stale_after_seconds'),
         skew=_nonneg(policy.get('max_future_skew_seconds', 60), 'max_future_skew_seconds'),
@@ -124,6 +255,9 @@ def validate_policy(policy):
     out['reserve_scaling'] = policy.get('reserve_scaling', 'prorated')
     if out['reserve_scaling'] not in ('prorated', 'fixed'):
         raise PolicyError('quota_policy.reserve_scaling 只能是 prorated/fixed。')
+    fast_mode = policy.get('fast_mode') or {}
+    if not isinstance(fast_mode, dict) or fast_mode.get('mode', 'conditional') not in ('conditional', 'always'):
+        raise PolicyError('quota_policy.fast_mode.mode 只能是 conditional/always。')
     for agent, value in (policy.get('capacity_factors') or {}).items():
         if _nonneg(value, 'capacity_factors.' + agent) <= 0:
             raise PolicyError('capacity_factors.%s 必须为正。' % agent)
@@ -173,6 +307,20 @@ def validate_policy(policy):
         fetching_wait=_nonneg(refresh.get('fetching_wait_seconds', 5), 'usage_refresh.fetching_wait_seconds'))
     if not 0 < out['refresh']['timeout'] <= 30:
         raise PolicyError('quota_policy.usage_refresh.timeout_seconds 需在 (0,30]。')
+    agy = policy.get('antigravity_agy_quota') or {}
+    if not isinstance(agy, dict):
+        raise PolicyError('quota_policy.antigravity_agy_quota 必须是对象。')
+    out['agy_quota'] = dict(enabled=bool(agy.get('enabled', False)))
+    if out['agy_quota']['enabled']:
+        command = agy.get('command', ['agy', '-p', '/quota', '--output-format', 'json'])
+        if not isinstance(command, list) or not command or any(
+                not isinstance(arg, str) or not arg or '\0' in arg for arg in command):
+            raise PolicyError('quota_policy.antigravity_agy_quota.command 必须是非空 argv 列表。')
+        out['agy_quota']['command'] = command
+        for name, default in (('timeout_seconds', 45), ('max_age_seconds', 300), ('retry_after_seconds', 120)):
+            out['agy_quota'][name] = _nonneg(agy.get(name, default), 'antigravity_agy_quota.' + name)
+        if not 0 < out['agy_quota']['timeout_seconds'] <= 120:
+            raise PolicyError('quota_policy.antigravity_agy_quota.timeout_seconds 需在 (0,120]。')
     take = policy.get('guard_stale_takeover') or {}
     burn = take.get('conservative_burn_pp_per_min', dict(session=1.5, weekly=0.25))
     if not isinstance(burn, dict):
@@ -201,11 +349,45 @@ def validate_policy(policy):
         out['budgets'][level] = {w: _nonneg(per.get(w), 'task_budget_points.%s.%s' % (level, w), 100)
                                  for w in WINDOWS}
     out['session_headroom'] = _validate_session_headroom(policy)
+    out['min_remaining'] = _validate_min_remaining(policy, out['provider_keys'])
     by_pool = out['primary_first'].get('min_weekly_pace_ratio_by_pool') or {}
     if not isinstance(by_pool, dict):
         raise PolicyError('primary_first.min_weekly_pace_ratio_by_pool 必须是对象。')
     out['primary_first']['min_weekly_pace_ratio_by_pool'] = {
         agent: _nonneg(v, 'primary_first.min_weekly_pace_ratio_by_pool.' + agent) for agent, v in by_pool.items()}
+    return out
+
+
+def _known_pool_keys(provider_keys):
+    keys = {v for v in (provider_keys or {}).values() if isinstance(v, str) and v}
+    if 'antigravity' in keys:
+        for group in AGY_KNOWN_GROUPS:
+            if group != AGY_DEFAULT_GROUP:
+                keys.add('antigravity:' + group)
+    return keys
+
+
+def _validate_min_remaining(policy, provider_keys):
+    """Per-pool minimum raw remaining pp required before dispatching (before reserves). Absence is opt-out."""
+    raw = policy.get('min_remaining_pp_by_pool')
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PolicyError('quota_policy.min_remaining_pp_by_pool 必须是对象。')
+    known = _known_pool_keys(provider_keys)
+    out = {}
+    for pool, per in raw.items():
+        if not isinstance(pool, str) or pool not in known:
+            raise PolicyError('quota_policy.min_remaining_pp_by_pool 包含未知额度键：%r。' % (pool,))
+        if not isinstance(per, dict) or not per:
+            raise PolicyError('quota_policy.min_remaining_pp_by_pool.%s 必须是非空对象。' % pool)
+        normalized = {}
+        for w, value in per.items():
+            if w not in WINDOWS:
+                raise PolicyError('quota_policy.min_remaining_pp_by_pool.%s 包含未知窗口 %r（只能是 %s）。'
+                                  % (pool, w, '/'.join(WINDOWS)))
+            normalized[w] = _nonneg(value, 'min_remaining_pp_by_pool.%s.%s' % (pool, w), 100)
+        out[pool] = normalized
     return out
 
 
@@ -226,12 +408,12 @@ def _validate_session_headroom(policy):
         per = value if isinstance(value, dict) else dict(normal=value, hard=value)
         by_kind[kind] = {level: _nonneg(per.get(level), 'session_headroom.by_kind.%s.%s' % (kind, level), 100)
                          for level in ('normal', 'hard')}
-    # The near-reset exemption uses the quota guard's own default session burn and floor.
+    # The exemption has its own burn rate, falling back to the guard default.
     guard = policy.get('quota_guard') or {}
-    burn = (guard.get('default_burn_pp_per_min') or {}).get('session', 1.5)
+    burn = raw.get('near_reset_burn_pp_per_min', (guard.get('default_burn_pp_per_min') or {}).get('session', 1.5))
     floor = guard.get('floor_pp', 5)
-    if _nonneg(burn, 'quota_guard.default_burn_pp_per_min.session') <= 0:
-        raise PolicyError('quota_guard.default_burn_pp_per_min.session 必须为正。')
+    if _nonneg(burn, 'session_headroom.near_reset_burn_pp_per_min') <= 0:
+        raise PolicyError('session_headroom.near_reset_burn_pp_per_min 必须为正。')
     return dict(enabled=bool(raw.get('enabled', True)), pools=list(pools), levels=levels, by_kind=by_kind,
                 burn=float(burn), floor=_nonneg(floor, 'quota_guard.floor_pp', 100))
 
@@ -285,6 +467,20 @@ def note_headroom_verdict(info):
                         '，临近重置豁免（距重置 %.1f 分钟×%.4g+%.4g=%.4g）' % (
                             info['minutes_to_reset'], sh['burn_pp_per_min'], sh['floor_pp'], sh['near_reset_cap_pp'])
                         if sh['near_reset_exempt'] else ''))
+
+
+def _min_remaining_shortfall(pol, key, w, info):
+    """Raw remaining percentage threshold for this pool/window (before subtracting reserves), or None."""
+    thresholds = (pol.get('min_remaining') or {}).get(key)
+    if not thresholds or w not in thresholds:
+        return None
+    floor = thresholds[w]
+    info['min_remaining_pp'] = floor
+    if info['remaining_pp'] + EPS >= floor:
+        return None
+    pool_label = POOL_LABELS.get(key, key)
+    win_label = WINDOW_LABELS.get(w, w)
+    return '%s%s剩余 %.4g%% 低于派发门槛 %.4g%%' % (pool_label, win_label, info['remaining_pp'], floor)
 
 
 def _shortfall(w, info):
@@ -463,6 +659,20 @@ def log_covers_orca_error(prov, pol, now_ms):
     return _num(updated) and -pol['skew'] <= (now_ms - updated) / 1000.0 <= pol['stale']
 
 
+def _normalize_orca_agy_window(win, ref_ms):
+    if not isinstance(win, dict):
+        return None
+    kept = {k: win.get(k) for k in ('usedPercent', 'windowMinutes', 'resetsAt')}
+    used, mins, reset = kept['usedPercent'], kept['windowMinutes'], kept['resetsAt']
+    # Orca encodes an unstarted Antigravity bucket (remaining_fraction=1, reset_time=1970-01-01T00:00:00Z)
+    # as usedPercent=0 and resetsAt=0. Partial usage with resetsAt=0 stays invalid.
+    if (_num(used) and abs(used) <= EPS and _num(reset) and reset == 0
+            and _num(mins) and mins > 0 and _num(ref_ms) and ref_ms > 0):
+        kept['usedPercent'] = 0.0
+        kept['resetsAt'] = int(ref_ms) + int(mins) * 60000
+    return kept
+
+
 def fetch_snapshot(pol, runner=None, clock=None, log_roots=None):
     """One read-only, time-bounded query. Failure becomes a reason, never a number."""
     runner, clock = runner or subprocess.run, clock or time.time
@@ -470,7 +680,7 @@ def fetch_snapshot(pol, runner=None, clock=None, log_roots=None):
     snap = dict(ok=False, reason=None, queried_at_ms=queried, providers={},
                 source='orca account list --json')
     try:
-        proc = runner(pol['command'], capture_output=True, timeout=pol['timeout'],
+        proc = runner(pol.get('command', ORCA_ACCOUNT_CMD), capture_output=True, timeout=pol['timeout'],
                       stdin=subprocess.DEVNULL, check=False)
     except subprocess.TimeoutExpired:
         snap['reason'] = '额度查询超时（%gs）' % pol['timeout']
@@ -508,6 +718,7 @@ def fetch_snapshot(pol, runner=None, clock=None, log_roots=None):
                 kept['retry_at_ms'] = meta['retryAtMs']
             if meta.get('failureKind') is not None:
                 kept['failure_kind'] = _safe(meta['failureKind'])
+        agy_ref_ms = entry.get('updatedAt') if (_num(entry.get('updatedAt')) and entry.get('updatedAt') > 0) else queried
         for w in WINDOWS:
             win = entry.get(w)
             if key == 'antigravity':
@@ -523,8 +734,10 @@ def fetch_snapshot(pol, runner=None, clock=None, log_roots=None):
                            and not isinstance(b.get('windowMinutes'), bool)] if isinstance(buckets, list) else []
                 win = matches[0] if len(matches) == 1 else None
                 kept['quota_group'] = 'Gemini Models'
-            kept[w] = ({k: win.get(k) for k in ('usedPercent', 'windowMinutes', 'resetsAt')}
-                       if isinstance(win, dict) else None)
+                kept[w] = _normalize_orca_agy_window(win, agy_ref_ms)
+            else:
+                kept[w] = ({k: win.get(k) for k in ('usedPercent', 'windowMinutes', 'resetsAt')}
+                           if isinstance(win, dict) else None)
         for cap in CAP_WINDOWS:
             win = entry.get(cap)
             kept[cap] = ({k: win.get(k) for k in ('usedPercent', 'windowMinutes', 'resetsAt')}
@@ -534,6 +747,28 @@ def fetch_snapshot(pol, runner=None, clock=None, log_roots=None):
         # Tells whose numbers a remembered reading holds; the identity itself is not kept.
         kept['account_digest'] = account_digest(result.get(key))
         snap['providers'][key] = kept
+        if key == 'antigravity' and isinstance(entry.get('buckets'), list):
+            buckets = entry['buckets']
+            for extra_group in (AGY_CLAUDE_GROUP,):
+                extra = dict(status=entry.get('status'), updatedAt=entry.get('updatedAt'),
+                             quota_group=extra_group, account_digest=kept['account_digest'])
+                if 'retry_at_ms' in kept:
+                    extra['retry_at_ms'] = kept['retry_at_ms']
+                if 'failure_kind' in kept:
+                    extra['failure_kind'] = kept['failure_kind']
+                found_any = False
+                for w in WINDOWS:
+                    matches = [b for b in buckets
+                               if isinstance(b, dict)
+                               and b.get('group') == extra_group
+                               and b.get('windowMinutes') == pol['windows'][w]['expected']
+                               and not isinstance(b.get('windowMinutes'), bool)]
+                    win = matches[0] if len(matches) == 1 else None
+                    if win is not None:
+                        found_any = True
+                    extra[w] = _normalize_orca_agy_window(win, agy_ref_ms)
+                if found_any:
+                    snap['providers']['antigravity:' + extra_group] = extra
     snap['ok'] = True
     return snap
 
@@ -597,6 +832,204 @@ def _bounded_flock(fd, seconds):
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.05)
+
+
+AGY_WINDOWS = {'5h': ('session', 300), 'weekly': ('weekly', 10080)}
+
+
+def _parse_agy_group_buckets(buckets, now_ms):
+    if not isinstance(buckets, list):
+        return None
+    parsed = {}
+    for window, (name, minutes) in AGY_WINDOWS.items():
+        matches = [b for b in buckets if isinstance(b, dict) and b.get('window') == window]
+        if len(matches) != 1:
+            return None
+        fraction = matches[0]['remaining_fraction']
+        if not _num(fraction) or not 0 <= fraction <= 1:
+            return None
+        reset = datetime.fromisoformat(matches[0]['reset_time'].replace('Z', '+00:00'))
+        if reset.tzinfo is None:
+            return None
+        if reset.year == 1970:
+            # Remaining fraction 1 with epoch reset means an unstarted window; <1 with epoch remains invalid.
+            if abs(fraction - 1.0) > EPS:
+                return None
+            used = 0.0
+            reset_ms = int(now_ms) + minutes * 60000
+        else:
+            reset_ms = int(reset.timestamp() * 1000)
+            if reset_ms <= now_ms:
+                return None
+            used = round((1 - fraction) * 100, 1)
+        parsed[name] = dict(usedPercent=used, windowMinutes=minutes, resetsAt=reset_ms)
+    return parsed
+
+
+def _parse_agy_quota(stdout, now_ms):
+    try:
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode('utf-8')
+        decoder = json.JSONDecoder()
+        # agy emits a JSON record on its own line. Ignore any startup lines.
+        for start in re.finditer(r'(?m)^[ \t]*(?=\S)', stdout or ''):
+            try:
+                payload, _ = decoder.raw_decode(stdout, start.end())
+                break
+            except json.JSONDecodeError:
+                continue
+        else:
+            return 'parse_error', None
+        if payload['status'] != 'SUCCESS':
+            return 'invalid', None
+        groups = payload['command']['data']['groups']
+        if not isinstance(groups, list):
+            return 'invalid', None
+        gemini = [g for g in groups if isinstance(g, dict) and g.get('name') == AGY_DEFAULT_GROUP]
+        if not gemini:
+            return 'no_gemini_group', None
+        if len(gemini) != 1:
+            return 'invalid', None
+        gemini_windows = _parse_agy_group_buckets(gemini[0].get('buckets'), now_ms)
+        if gemini_windows is None:
+            return 'invalid', None
+        result = dict(cache_version=AGY_CACHE_VERSION, updatedAt=now_ms, **gemini_windows)
+        parsed_groups = {AGY_DEFAULT_GROUP: dict(updatedAt=now_ms, **gemini_windows)}
+        for group_name in (AGY_CLAUDE_GROUP,):
+            matches = [g for g in groups if isinstance(g, dict) and g.get('name') == group_name]
+            if len(matches) == 1:
+                extra_windows = _parse_agy_group_buckets(matches[0].get('buckets'), now_ms)
+                if extra_windows is not None:
+                    parsed_groups[group_name] = dict(updatedAt=now_ms, **extra_windows)
+        result['groups'] = parsed_groups
+    except UnicodeError:
+        return 'parse_error', None
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError, RecursionError):
+        return 'invalid', None
+    return 'ok', result
+
+
+def _validate_cached_agy_windows(entry, now_ms):
+    out = {}
+    for name, minutes in AGY_WINDOWS.values():
+        win = entry[name]
+        used, reset = win['usedPercent'], win['resetsAt']
+        if (not _num(used) or not 0 <= used <= 100 or not _num(reset)
+                or reset <= now_ms or win['windowMinutes'] != minutes):
+            return None
+        out[name] = dict(usedPercent=used, windowMinutes=minutes, resetsAt=reset)
+    return out
+
+
+def _cached_agy_quota(state, now_ms, max_age, required_groups=(), partial_ok=False):
+    try:
+        if state.get('cache_version') != AGY_CACHE_VERSION:
+            return None
+        fetched = state.get('updatedAt')
+        if not _num(fetched) or not 0 <= now_ms - fetched <= max_age * 1000:
+            return None
+        base_windows = _validate_cached_agy_windows(state, now_ms)
+        if base_windows is None:
+            return None
+        result = dict(cache_version=AGY_CACHE_VERSION, updatedAt=fetched, **base_windows)
+        parsed_groups = {AGY_DEFAULT_GROUP: dict(updatedAt=fetched, **base_windows)}
+        raw_groups = state.get('groups')
+        if isinstance(raw_groups, dict):
+            for group_name, entry in raw_groups.items():
+                if not isinstance(group_name, str) or group_name == AGY_DEFAULT_GROUP or not isinstance(entry, dict):
+                    continue
+                extra_windows = _validate_cached_agy_windows(entry, now_ms)
+                if extra_windows is not None:
+                    parsed_groups[group_name] = dict(updatedAt=fetched, **extra_windows)
+        if required_groups:
+            if partial_ok:
+                if not any(req in parsed_groups for req in required_groups):
+                    return None
+            elif any(req not in parsed_groups for req in required_groups):
+                return None
+        result['groups'] = parsed_groups
+    except (KeyError, TypeError, OverflowError):
+        return None
+    return result
+
+
+def _read_agy_quota(config, clock, runner, max_age_override=None, required_groups=()):
+    path = routing_state_dir() / 'agy-quota.json'
+    max_age = config['max_age_seconds'] if max_age_override is None else max_age_override
+
+    def read_cache():
+        state = _read_state(path)
+        return state, _cached_agy_quota(state, int(clock() * 1000), max_age,
+                                        required_groups=required_groups, partial_ok=(runner is None))
+
+    _, cached = read_cache()
+    if cached is not None:
+        return 'cached', cached
+    if runner is None:
+        return 'preview_cache_only', None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path.with_suffix('.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            # Wait up to one agy timeout so concurrent guards/plans reuse the fresh cache instead of spawning duplicates.
+            if not _bounded_flock(fd, config['timeout_seconds']):
+                _, cached = read_cache()
+                return ('cached', cached) if cached is not None else ('busy', None)
+            state, cached = read_cache()
+            if cached is not None:
+                return 'cached', cached
+            attempted = state.get('failedAt')
+            if (state.get('cache_version') == AGY_CACHE_VERSION and _num(attempted)
+                    and 0 <= clock() * 1000 - attempted < config['retry_after_seconds'] * 1000):
+                return 'retry_wait', None
+            timeout = config['timeout_seconds']
+            command = [*config['command'], '--print-timeout', '%gs' % timeout]
+            try:
+                proc = runner(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+                now_ms = int(clock() * 1000)
+                status, value = (_parse_agy_quota(proc.stdout, now_ms) if proc.returncode == 0
+                                 else ('invalid', None))
+            except subprocess.TimeoutExpired:
+                status, value = 'timeout', None
+            except OSError:
+                status, value = 'invalid', None
+            _write_state(path, value if value is not None else dict(cache_version=AGY_CACHE_VERSION,
+                                                                    failedAt=int(clock() * 1000)))
+            return status, value
+        finally:
+            os.close(fd)
+    except (OSError, OverflowError):
+        return 'invalid', None
+
+
+def _merge_agy_quota(snap, pol, clock, runner, requested_keys=()):
+    config = pol.get('agy_quota') or {}
+    agy_keys = [k for k in requested_keys if _is_agy_provider_key(k)] or ['antigravity']
+    missing_groups = []
+    for key in agy_keys:
+        orca = snap['providers'].get(key) or {}
+        if not (orca.get('status') == 'ok' and all(orca.get(w) is not None for w in WINDOWS)):
+            group = _agy_group_for_key(key)
+            if group and group not in missing_groups:
+                missing_groups.append(group)
+    if not config.get('enabled'):
+        status, data = 'disabled', None
+    elif not missing_groups:
+        status, data = 'orca_ok_not_needed', None
+    else:
+        effective_max_age = min(config['max_age_seconds'], pol['stale'])
+        status, data = _read_agy_quota(config, clock, runner, max_age_override=effective_max_age,
+                                       required_groups=tuple(missing_groups))
+    snap['agy_quota_status'] = status
+    if data is not None:
+        groups = data.get('groups') or {AGY_DEFAULT_GROUP: {k: data[k] for k in ('updatedAt',) + WINDOWS if k in data}}
+        for group_name, gdata in groups.items():
+            target_key = 'antigravity' if group_name == AGY_DEFAULT_GROUP else ('antigravity:' + group_name)
+            existing = snap['providers'].get(target_key) or {}
+            if not (existing.get('status') == 'ok' and all(existing.get(w) is not None for w in WINDOWS)):
+                snap['providers'][target_key] = dict(gdata, status='ok', data_source='agy_quota',
+                                                     quota_group=group_name)
 
 
 def _orca_user_data():
@@ -702,6 +1135,9 @@ def _stale_keys(snap, keys, pol, now_ms):
     stale, limit = [], pol['stale'] * 1000
     for key in keys:
         prov = snap['providers'].get(key)
+        if prov is None and _is_agy_provider_key(key) and (pol.get('agy_quota') or {}).get('enabled'):
+            # Orca 1.4.283 omits antigravity rateLimits; agy_quota fills it below without burning the shared Orca refresh slot.
+            continue
         if prov is not None and prov.get('status') == 'fetching':
             continue  # Someone is already fetching; asking again helps nobody.
         updated = prov.get('updatedAt') if prov else None
@@ -782,7 +1218,22 @@ def remember_good_reading(pol, snap):
         pass  # The takeover then simply has less to go on and stays closed.
 
 
-def fresh_snapshot(pol, keys, runner=None, clock=None, refresher=None, sleep=None):
+def fresh_snapshot(pol, keys, runner=None, clock=None, refresher=None, sleep=None, *, agy_runner=None):
+    """Read Orca, then fill missing Gemini/Claude-GPT windows for Antigravity consumers."""
+    clock = clock or time.time
+    keys = tuple(keys)
+    snap = _refresh_orca_snapshot(pol, keys, runner, clock, refresher, sleep)
+    if any(_is_agy_provider_key(k) for k in keys):
+        command_runner = None
+        if refresher is not None:
+            command_runner = agy_runner
+            if runner is None and not os.environ.get('ORCA_ROUTING_TEST_NO_AGY'):
+                command_runner = command_runner or subprocess.run
+        _merge_agy_quota(snap, pol, clock, command_runner, requested_keys=keys)
+    return snap
+
+
+def _refresh_orca_snapshot(pol, keys, runner=None, clock=None, refresher=None, sleep=None):
     """The shared read for plan, start and the guard. Refreshes only when one of these providers is stale.
 
     Everything here fails toward the original read: no refresher, a failed or rate-limited
@@ -870,13 +1321,20 @@ def _window(pol, wname, win, now_ms, reserve, factor, budget, horizon=None):
         return None, '%s usedPercent 异常' % wname
     if not _num(mins) or mins != spec['expected']:
         return None, '%s 窗口长度不匹配（需 %d 分钟）' % (wname, spec['expected'])
-    if not _num(reset) or reset <= 0:
+    idle_window = False
+    if reset is None and used == 0:
+        # An unstarted 0%-used window (e.g. Claude's idle 5h session window) has resetsAt=null;
+        # treat it conservatively as a full window so full reserve is protected and weekly limits still evaluate.
+        to_reset = float(mins)
+        idle_window = True
+    elif not _num(reset) or reset <= 0:
         return None, '%s resetsAt 缺失或异常' % wname
-    to_reset = (reset - now_ms) / 60000.0
-    if to_reset <= 0:
-        return None, '%s resetsAt 已过去' % wname
-    if to_reset > mins + pol['skew'] / 60.0:
-        return None, '%s resetsAt 超出窗口长度' % wname
+    else:
+        to_reset = (reset - now_ms) / 60000.0
+        if to_reset <= 0:
+            return None, '%s resetsAt 已过去' % wname
+        if to_reset > mins + pol['skew'] / 60.0:
+            return None, '%s resetsAt 超出窗口长度' % wname
     remaining = 100.0 - used
     configured_reserve = reserve
     if pol['reserve_scaling'] == 'prorated':
@@ -989,7 +1447,7 @@ def apply_stale_takeover(cand, profile, pol, snap, budget, now_ms, margin_minute
     cfg, agent = pol['stale_takeover'], cand['agent']
     if not cfg['enabled'] or cand['status'] != 'unknown' or agent not in cfg['agents'] or not snap.get('ok'):
         return cand
-    key = pol['provider_keys'].get(agent)
+    key = provider_key_for(profile, pol)
     details, why = _takeover_judgement(agent, profile, pol, snap['providers'].get(key), key, budget, now_ms,
                                        margin_minutes, headroom)
     if why:
@@ -1030,7 +1488,7 @@ def apply_handoff_margin(cand, profile, pol, snap, budget, now_ms, margin_minute
             return refuse(_reset_within_margin(name, info, margin_minutes))
     if cand['data_age_seconds'] + margin_minutes * 60 <= pol['stale']:
         return cand
-    key = pol['provider_keys'].get(agent)
+    key = provider_key_for(profile, pol)
     if agent not in cfg['agents']:
         return refuse('%s 数据加交接余量 %g 分钟后会过期，且该账户池不适用有界过期接手' % (key, margin_minutes))
     details, why = _takeover_judgement(agent, profile, pol, snap['providers'].get(key), key, budget, now_ms,
@@ -1046,7 +1504,7 @@ def evaluate_candidate(name, profile, role, pol, snap, budget, now_ms, task_rule
     # Models that burn the shared pool faster (Fable) need a proportionally larger budget.
     budget = {w: v * profile.get('budget_multiplier', 1) for w, v in budget.items()}
     cand = dict(profile=name, agent=profile.get('agent'), model=profile.get('model'), role=role,
-                status=None, reasons=[], auto_selectable=True, windows={}, caps={}, score=None,
+                status=None, reasons=[], auto_selectable=(role != 'trial'), windows={}, caps={}, score=None,
                 capacity_factor=None, data_updated_at_ms=None, data_age_seconds=None, data_source=None)
     if not profile.get('enabled') or not profile.get('model'):
         cand.update(status='disabled', reasons=[profile.get('blocked_reason') or '候选已禁用，不参与比较'])
@@ -1058,12 +1516,12 @@ def evaluate_candidate(name, profile, role, pol, snap, budget, now_ms, task_rule
         cand['reasons'].append('备选所需工具/账户能力未独立确认；额度不足或占优都不能自动选用')
     agent = profile['agent']
     factor = pol['factors'].get(agent)
-    key = pol['provider_keys'].get(agent)
+    key = provider_key_for(profile, pol)
     cand['capacity_factor'] = factor
     unknown = []
     if factor is None or key is None:
         unknown.append('配置缺少 %s 的 capacity_factor 或 provider_keys' % agent)
-    elif not snap['ok']:
+    elif not snap['ok'] and (snap['providers'].get(key) or {}).get('data_source') != 'agy_quota':
         unknown.append(snap['reason'])
     elif key not in snap['providers']:
         unknown.append('额度数据缺少 %s' % key)
@@ -1107,8 +1565,12 @@ def evaluate_candidate(name, profile, role, pol, snap, budget, now_ms, task_rule
         cand.update(status='unknown', reasons=cand['reasons'] + unknown, unknown_reasons=unknown)
         return cand
     note_headroom_verdict(cand['windows'].get('session'))
-    short = [why for why in (_shortfall(w, i) for w, i in list(cand['windows'].items()) + list(cand['caps'].items()))
-             if why]
+    min_short = [why for why in (_min_remaining_shortfall(pol, key, w, i) for w, i in cand['windows'].items())
+                 if why]
+    short = min_short + [why for why in (_shortfall(w, i) for w, i in list(cand['windows'].items()) + list(cand['caps'].items()))
+                         if why]
+    if min_short:
+        cand['min_remaining_blocked'] = True
     if short:
         cand.update(status='insufficient', reasons=cand['reasons'] + short)
     else:
@@ -1116,9 +1578,9 @@ def evaluate_candidate(name, profile, role, pol, snap, budget, now_ms, task_rule
     return cand
 
 
-def score_candidates(cands, pol):
-    """Normalize each window over eligible candidates, then weight. Others get no score."""
-    eligible = [c for c in cands if c['status'] == 'eligible']
+def score_candidates(cands, pol, *, compare=True):
+    """Normalize each window over eligible primary/alternate candidates, then weight. Others get no score."""
+    eligible = [c for c in cands if compare and c['status'] == 'eligible' and c['role'] not in ('trial',) + FALLBACK_ROLES]
     wsum = sum(v['weight'] for v in pol['windows'].values())
     for w in WINDOWS:
         total = sum(c['windows'][w]['raw'] for c in eligible)
@@ -1144,12 +1606,18 @@ def primary_first_threshold(pf, agent):
     return pf.get('min_weekly_pace_ratio', 1.0), 'min_weekly_pace_ratio'
 
 
-def resolve(cands, pol, prefer_primary=False):
-    """Pick among [primary, alternate?] candidates. Returns dict(selected|blocked)."""
+def resolve(cands, pol, prefer_primary=False, alternate_mode='score'):
+    """Pick among [primary, alternate?, alternate2?, alternate3?] candidates. Returns dict(selected|blocked).
+
+    alternate_mode='fallback_only': a usable primary is picked without comparing scores; the alternate (and then
+    alternate2/alternate3) is evaluated only when the primary cannot be picked automatically.
+    """
     primary = cands[0]
-    alt = cands[1] if len(cands) > 1 else None
+    alt = cands[1] if len(cands) > 1 and cands[1]['role'] == 'alternate' else None
+    fallbacks = list(cands[2:] if alt else cands[1:])
     holds_reserve = lambda c: any(v > 0 for v in pol['reserves'].get(c['agent'], {}).values())
     alt_ok = alt is not None and alt['status'] == 'eligible' and alt['auto_selectable']
+    role_labels = {'alternate2': '第二备选', 'alternate3': '第三备选'}
 
     def blocked(code, why):
         return dict(selected=None, blocked_code=code, blocked_reason=why, reason=why, warnings=[])
@@ -1162,8 +1630,35 @@ def resolve(cands, pol, prefer_primary=False):
         return '；'.join('%s[%s]: %s' % (c['profile'], c['status'], '，'.join(c['reasons']) or '-')
                          for c in items if c is not None)
 
+    def try_fallbacks(prefix_items):
+        prior = [c for c in prefix_items if c is not None]
+        for idx, fb in enumerate(fallbacks):
+            if fb['status'] == 'eligible' and fb['auto_selectable']:
+                label = role_labels.get(fb['role'], fb['role'])
+                prior_desc = '主选与备选均不可用' if idx == 0 else '主选、备选及前序备选均不可用'
+                return pick(fb, '%s，使用%s %s：%s' % (prior_desc, label, fb['profile'], detail(*prior)))
+            prior.append(fb)
+        return None
+
     st = primary['status']
+    fallback_only = alternate_mode == 'fallback_only'
+    if fallback_only and alt is not None:
+        if st == 'eligible' and primary['auto_selectable']:
+            return pick(primary, '主选 %s 额度合格，按满额才降级规则直接选用，不与备选比较' % primary['profile'])
+        if st in ('insufficient', 'disabled'):
+            state = '额度不足' if st == 'insufficient' else '已在配置中禁用'
+            if alt_ok:
+                return pick(alt, '主选 %s %s（%s），按满额才降级规则降级到备选 %s'
+                            % (primary['profile'], state, '，'.join(primary['reasons']) or '-', alt['profile']))
+            if fallbacks:
+                picked = try_fallbacks([primary, alt])
+                if picked is not None:
+                    return dict(picked, reason='按满额才降级规则：' + picked['reason'])
+        # Unknown primary and every "nothing usable" outcome keep the shared rules below.
     if st == 'eligible':
+        if not primary['auto_selectable']:
+            return try_fallbacks([primary, alt]) or blocked(
+                'capability_unconfirmed', '没有能力已确认的可用候选：' + detail(primary, alt, *fallbacks))
         if alt is None:
             return pick(primary, '唯一候选额度合格')
         if alt_ok:
@@ -1192,14 +1687,30 @@ def resolve(cands, pol, prefer_primary=False):
     if st == 'insufficient':
         if alt_ok:
             return pick(alt, '首次额度选择：主选已知额度不足，备选合格（非失败重试）：' + detail(primary))
+        if fallbacks:
+            picked = try_fallbacks([primary, alt])
+            if picked is not None:
+                return picked
+            others = [c for c in ([alt] + fallbacks) if c is not None]
+            code = ('quota_insufficient' if all(c['status'] in ('insufficient', 'disabled') for c in others)
+                    else ('quota_unknown' if any(c['status'] == 'unknown' for c in others)
+                          else 'capability_unconfirmed'))
+            tail_label = '、'.join(role_labels.get(fb['role'], fb['role']) for fb in fallbacks)
+            return blocked(code, '主选、备选与%s均不可用，交回协调者：%s' % (tail_label, detail(primary, alt, *fallbacks)))
         return blocked('quota_insufficient' if alt is None or alt['status'] in ('insufficient', 'disabled')
                        else ('capability_unconfirmed' if alt['status'] == 'eligible' else 'quota_unknown'),
                        '主选额度不足且无可自动选用的备选，交回协调者：' + detail(primary, alt))
     if st == 'disabled':
         if alt_ok:
             return pick(alt, '主选已在配置中禁用，不参与；备选额度合格：' + detail(primary))
+        if fallbacks:
+            picked = try_fallbacks([primary, alt])
+            if picked is not None:
+                return picked
+            tail_label = '、'.join(role_labels.get(fb['role'], fb['role']) for fb in fallbacks)
+            return blocked('no_candidate', '主选已禁用且备选、%s均不可用，交回协调者：%s' % (tail_label, detail(primary, alt, *fallbacks)))
         return blocked('no_candidate', '主选已禁用且备选不可用，交回协调者：' + detail(primary, alt))
-    # primary unknown: alternate never wins by default.
+    # primary unknown: neither alternate nor fallbacks win by default.
     if holds_reserve(primary):
         return blocked('quota_unknown',
                        '%s 属于带调度预留的共享池，额度未知无法保障预留；备选不会因此自动胜出，交回协调者：%s'
@@ -1212,7 +1723,7 @@ def resolve(cands, pol, prefer_primary=False):
 
 def explicit_resolve(cand, pol):
     st = cand['status']
-    if st == 'eligible' and not cand['auto_selectable']:
+    if st == 'eligible' and cand['role'] != 'trial' and not cand['auto_selectable']:
         return dict(selected=None, blocked_code='capability_unconfirmed', reason='; '.join(cand['reasons']),
                     blocked_reason='显式指定的 %s 所需工具/账户能力未独立确认，额度合格也不能启动：%s'
                     % (cand['profile'], '；'.join(cand['reasons'])), warnings=[])
@@ -1222,34 +1733,43 @@ def explicit_resolve(cand, pol):
     why = '；'.join(cand['reasons']) or st
     if st == 'unknown' and not any(v > 0 for v in pol['reserves'].get(cand['agent'], {}).values()):
         if pol['unknown_primary'] == 'allow':
+            warning = '未经额度校验' if cand['role'] == 'trial' else '额度未校验'
             return dict(selected=cand['profile'], blocked_code=None, blocked_reason=None,
-                        reason='用户显式指定；该账户无调度预留，额度未校验', warnings=['额度未校验：' + why])
+                        reason='用户显式指定；该账户无调度预留，' + warning, warnings=[warning + '：' + why])
     code = {'unknown': 'quota_unknown', 'insufficient': 'quota_insufficient'}.get(st, 'no_candidate')
+    boundary = '调度预留/预算/派发门槛' if cand.get('min_remaining_blocked') else '调度预留/预算'
     return dict(selected=None, blocked_code=code,
-                blocked_reason='显式指定的 %s 不能绕过调度预留/预算：%s' % (cand['profile'], why),
+                blocked_reason='显式指定的 %s 不能绕过%s：%s' % (cand['profile'], boundary, why),
                 reason=why, warnings=[])
 
 
 def select(config, kind, complexity, budget_override=None, explicit_profile=None,
-           runner=None, clock=None, refresher=None, stale_takeover=None):
+           runner=None, clock=None, refresher=None, stale_takeover=None, *, agy_runner=None, now=None):
     """Evaluate candidates for a task. Reads policy fresh; never launches anything.
 
     refresher: the bounded refresh, or None for a plain read. stale_takeover ('plan'/'recheck'/'start'): passed only
     by route.py after verifying a live guard is the caller; nothing else widens the unknown-quota rules.
     """
+    clock = clock or time.time
+    now = clock() if now is None else now
+    validate_trial_profiles(config, now=now)
     pol = validate_policy(config.get('quota_policy'))
-    rule = config['tasks'][kind]
+    rule, temporary = task_rule(config, kind, now)
+    active = temporary is not None and temporary['active']
     if explicit_profile:
-        allowed = (rule['primary'], rule['alternate'], rule.get('escalation'))
-        if explicit_profile not in allowed:
-            raise ValueError('--profile 只能是该任务的 primary(%s)、alternate(%s) 或 escalation(%s)，不能扩展候选。'
-                             % (rule['primary'], rule['alternate'], rule.get('escalation')))
-        names = [(explicit_profile, 'primary' if explicit_profile == rule['primary'] else
-                  'alternate' if explicit_profile == rule['alternate'] else 'escalation')]
+        base = config['tasks'][kind] if active else None
+        names = [(explicit_profile, explicit_profile_role(rule, kind, explicit_profile, base))]
     else:
-        names = [(rule['primary'], 'primary'), (rule['alternate'], 'alternate')]
-    result = dict(policy_enabled=pol['enabled'], candidates=[], source=None, selection=None)
-    if not pol['enabled']:
+        names = [(rule[role], role) for role in CHAIN_ROLES if rule.get(role)]
+    # An explicit trial still needs quota checks even when ordinary routing is fixed.
+    policy_enabled = pol['enabled'] or bool(names and names[0][1] == 'trial')
+    result = dict(policy_enabled=policy_enabled, candidates=[], source=None, selection=None)
+    if not names:
+        why = '当前任务没有配置可自动选择的档位。'
+        result['selection'] = dict(selected=None, blocked_code='no_candidate', blocked_reason=why,
+                                   reason=why, warnings=[])
+        return result
+    if not policy_enabled:
         result['selection'] = dict(selected=names[0][0], blocked_code=None, blocked_reason=None,
                                    reason='quota_policy.enabled=false，按原固定路由', warnings=['额度策略已关闭'])
         return result
@@ -1257,10 +1777,10 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
     for w, v in (budget_override or {}).items():
         if v is not None:
             budget[w] = _nonneg(v, 'budget.' + w, 100)
-    clock = clock or time.time
-    keys = list(dict.fromkeys(pol['provider_keys'].get(config['models'][n].get('agent')) for n, _ in names
+    keys = list(dict.fromkeys(provider_key_for(config['models'][n], pol) for n, _ in names
                               if config['models'][n].get('enabled') and config['models'][n].get('model')))
-    snap = fresh_snapshot(pol, [k for k in keys if k], runner=runner, clock=clock, refresher=refresher)
+    snap = fresh_snapshot(pol, [k for k in keys if k], runner=runner, clock=clock, refresher=refresher,
+                          agy_runner=agy_runner)
     now_ms = int(clock() * 1000)  # evaluated after the query returns, so a reset passed meanwhile is caught
     cands = [evaluate_candidate(n, config['models'][n], role, pol, snap, budget, now_ms, rule, kind, complexity)
              for n, role in names]
@@ -1270,7 +1790,8 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
         headroom = session_headroom_for(pol, config['models'][explicit_profile].get('agent'), kind, complexity)
         apply_stale_takeover(cands[0], config['models'][explicit_profile], pol, snap, budget, now_ms, margin, headroom)
         apply_handoff_margin(cands[0], config['models'][explicit_profile], pol, snap, budget, now_ms, margin, headroom)
-    score_candidates(cands, pol)
+    alternate_mode = rule.get('alternate_mode', 'score')
+    score_candidates(cands, pol, compare=bool(explicit_profile) or not (active and alternate_mode == 'fallback_only'))
     result['candidates'] = cands
     result['budget_points'] = budget
     result['source'] = dict(command='orca account list --json (read-only); Codex 另读当前账户会话日志的 rate_limits', queried_at_ms=now_ms,
@@ -1279,6 +1800,7 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
                             stale_after_seconds=pol['stale'], refresh=snap.get('refresh'),
                             provider_updated_at_ms={k: v.get('updatedAt') for k, v in snap['providers'].items()},
                             provider_data_source={k: v.get('data_source', SOURCE_ORCA) for k, v in snap['providers'].items()},
+                            agy_quota_status=snap.get('agy_quota_status'),
                             codex_log_status=(snap['providers'].get(CODEX_LIMIT_ID) or {}).get('log_status'),
                             codex_orca_updated_at_ms=(snap['providers'].get(CODEX_LIMIT_ID) or {}).get('orca_updated_at'))
     # Not printed: route.py derives the reminder from it.
@@ -1290,7 +1812,8 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
             note = '守卫接手使用了过期但有界的额度数据（年龄 %.1f 分钟）' % taken['age_minutes']
             sel = dict(sel, reason=sel['reason'] + '；' + note, warnings=sel['warnings'] + [note])
     else:
-        sel = resolve(cands, pol, prefer_primary=bool(rule.get('prefer_primary')))
+        sel = resolve(cands, pol, prefer_primary=bool(rule.get('prefer_primary')),
+                      alternate_mode=alternate_mode)
     result['selection'] = sel
     return result
 

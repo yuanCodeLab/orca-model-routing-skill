@@ -179,6 +179,29 @@ class Bounded(unittest.TestCase):
 
 
 class NearReset(unittest.TestCase):
+    def custom_rate_config(self, rate=1.0):
+        config = base_config()
+        config['quota_policy']['session_headroom']['near_reset_burn_pp_per_min'] = rate
+        return config
+
+    def test_custom_near_reset_rate_boundaries(self):
+        cfg = self.custom_rate_config(1.0)
+        for minutes, status, threshold in ((15, 'eligible', 20), (16, 'insufficient', 21)):
+            with self.subTest(minutes=minutes):
+                result = select('feature', 'normal', pool(session(20, minutes), CODEX_SLOW), config=cfg)
+                sol = cand(result, 'sol')
+                self.assertEqual(sol['status'], status)
+                self.assertEqual(sol['windows']['session']['required_pp'], threshold)
+
+    def test_near_reset_rate_override_and_invalid_values(self):
+        pol = quota.validate_policy(self.custom_rate_config(1.0)['quota_policy'])
+        self.assertEqual(pol['session_headroom']['burn'], 1.0)
+        for bad in (0, -1, '1'):
+            with self.subTest(bad=bad):
+                config = self.custom_rate_config(bad)
+                with self.assertRaises(quota.PolicyError):
+                    quota.validate_policy(config['quota_policy'])
+
     def test_eight_minutes_to_reset_lowers_threshold_to_17(self):
         r = select('feature', 'normal', pool(session(20, minutes_to_reset=8), CODEX_SLOW))
         sol = cand(r, 'sol')

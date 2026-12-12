@@ -32,6 +32,7 @@ if not Path(ORCA).is_file():
     ORCA = 'orca'
 DEFAULTS = dict(enabled=True, pools=['codex'], poll_seconds=60,
                 default_burn_pp_per_min=dict(session=1.5, weekly=0.25),
+                default_burn_pp_per_min_by_pool={},
                 rate_window_minutes=10, rate_min_dt_minutes=3, rate_min_delta_pp=2,
                 grace_minutes=3, floor_pp=5, handoff_spacing_minutes=2)
 HANDOFF_END = '<!-- quota-handoff-complete -->'
@@ -67,7 +68,18 @@ REPORT_RESERVE_SECONDS = 60
 # Bound delivery confirmation before the guard exits so a delayed note cannot hold up the outcome.
 NOTE_CONFIRM_SECONDS = 15
 NOTE_CONFIRM_POLL_SECONDS = 3
-CANNOT_CONFIRM = '无法确认 Codex 在运行：'
+AGENT_LABELS = dict(codex='Codex', antigravity='Antigravity')
+
+
+def agent_label(agent):
+    return AGENT_LABELS.get(agent, str(agent))
+
+
+def cannot_confirm_prefix(agent='codex'):
+    return '无法确认 %s 在运行：' % agent_label(agent)
+
+
+CANNOT_CONFIRM = cannot_confirm_prefix('codex')
 DEFAULT_PHASE_LIMIT_SECONDS = 480
 ABS_PATH = re.compile(r"""(?<![\w./:~-])/[^\s'"`<>|,;:，。；：、（）()\[\]{}]+""")
 HOME_PATH = re.compile(r"""(?<![\w./:~-])~/[^\s'"`<>|,;:，。；：、（）()\[\]{}]+""")
@@ -87,6 +99,18 @@ def settings(config):
     burn = cfg['default_burn_pp_per_min']
     if not isinstance(burn, dict) or not all(quota._num(burn.get(w)) and burn[w] > 0 for w in quota.WINDOWS):
         raise ValueError('invalid quota_guard.default_burn_pp_per_min')
+    by_pool = raw.get('default_burn_pp_per_min_by_pool')
+    if by_pool is None:
+        by_pool = {}
+    if not isinstance(by_pool, dict):
+        raise ValueError('invalid quota_guard.default_burn_pp_per_min_by_pool')
+    normalized_by_pool = {}
+    for pool, per in by_pool.items():
+        if (not isinstance(pool, str) or not pool or not isinstance(per, dict) or not per
+                or any(w not in quota.WINDOWS or not quota._num(v) or v <= 0 for w, v in per.items())):
+            raise ValueError('invalid quota_guard.default_burn_pp_per_min_by_pool.' + str(pool))
+        normalized_by_pool[pool] = {w: float(v) for w, v in per.items()}
+    cfg['default_burn_pp_per_min_by_pool'] = normalized_by_pool
     if (cfg['poll_seconds'] <= 0 or cfg['grace_minutes'] <= 0 or cfg['floor_pp'] > 100 or
             cfg['rate_min_delta_pp'] <= 0 or not 0 < cfg['rate_min_dt_minutes'] <= cfg['rate_window_minutes']):
         raise ValueError('invalid quota_guard timing/floor')
@@ -360,14 +384,52 @@ def measured_burn(cfg, window, latest, samples, tolerance_ms):
     return delta / oldest_dt if delta >= cfg['rate_min_delta_pp'] else None
 
 
+def profile_for_meta(config, meta):
+    models = (config or {}).get('models') or {}
+    profile = models.get((meta or {}).get('profile'))
+    return profile if isinstance(profile, dict) else {'agent': (meta or {}).get('agent')}
+
+
+def provider_key_for_meta(config, meta, pol=None):
+    if pol is None:
+        pol = quota.validate_policy(config['quota_policy'])
+    return quota.provider_key_for(profile_for_meta(config, meta), pol)
+
+
+def pool_lock_key(config, meta):
+    """Per-quota-pool handoff lock key; keeps agent name for default pools so lock files stay stable."""
+    agent = (meta or {}).get('agent') or 'codex'
+    try:
+        if isinstance(config, dict) and isinstance(config.get('quota_policy'), dict):
+            pol = quota.validate_policy(config['quota_policy'])
+            key = provider_key_for_meta(config, meta, pol)
+            if key and key != agent:
+                return re.sub(r'[^A-Za-z0-9_-]+', '_', key).strip('_') or agent
+    except Exception:
+        pass
+    return agent
+
+
+def default_burn_rate(cfg, agent, window, provider_key=None):
+    """Per-pool default burn rate: provider key first, then agent name, then global default."""
+    by_pool = cfg.get('default_burn_pp_per_min_by_pool') or {}
+    for key in (provider_key, agent):
+        if not key:
+            continue
+        per = by_pool.get(key)
+        if isinstance(per, dict) and window in per:
+            return float(per[window])
+    return float(cfg['default_burn_pp_per_min'][window])
+
+
 def window_trigger(cfg, window, remaining, to_reset, burn):
     projected = remaining - burn * cfg['grace_minutes']
     # Handoff takes up to grace_minutes; a window resetting by then restores itself first.
     reset_exempt = to_reset <= cfg['grace_minutes']
-    return projected, reset_exempt, projected <= cfg['floor_pp'] and not reset_exempt
+    return projected, reset_exempt, projected <= cfg['floor_pp'] + quota.EPS and not reset_exempt
 
 
-def predict(config, agent, snapshot, now, samples=None):
+def predict(config, agent, snapshot, now, samples=None, profile=None):
     """Validate using existing quota rules; project each window independently.
 
     Data age is never charged as consumption: the snapshot already carries the
@@ -375,10 +437,16 @@ def predict(config, agent, snapshot, now, samples=None):
     """
     cfg = settings(config)
     pol = quota.validate_policy(config['quota_policy'])
-    prov = snapshot.get('providers', {}).get(pol['provider_keys'].get(agent), {})
-    probe = quota.evaluate_candidate('guard', dict(agent=agent, model='guard', enabled=True),
+    if isinstance(profile, str):
+        profile = (config.get('models') or {}).get(profile)
+    probe_profile = (dict(profile, agent=agent, model=profile.get('model') or 'guard', enabled=True)
+                     if isinstance(profile, dict) else dict(agent=agent, model='guard', enabled=True))
+    provider_key = quota.provider_key_for(probe_profile, pol)
+    prov = snapshot.get('providers', {}).get(provider_key, {})
+    probe = quota.evaluate_candidate('guard', probe_profile,
                                     'primary', pol, snapshot, pol['budgets']['normal'], int(now*1000))
     result = dict(valid=probe['status'] != 'unknown', reasons=probe['reasons'],
+                  provider_key=provider_key,
                   data_age_minutes=probe['data_age_seconds'] / 60 if probe['data_age_seconds'] is not None else None,
                   data_source=probe['data_source'], windows={}, trigger_windows=[])
     if not result['valid']:
@@ -387,7 +455,7 @@ def predict(config, agent, snapshot, now, samples=None):
     for w in quota.WINDOWS:
         win = prov[w]
         measured = measured_burn(cfg, w, prov, samples, tolerance_ms)
-        burn = float(cfg['default_burn_pp_per_min'][w]) if measured is None else measured
+        burn = default_burn_rate(cfg, agent, w, provider_key=provider_key) if measured is None else measured
         remaining = 100 - win['usedPercent']
         to_reset = (win['resetsAt'] - now * 1000) / 60000
         projected, reset_exempt, triggered = window_trigger(cfg, w, remaining, to_reset, burn)
@@ -405,9 +473,12 @@ def plan_warnings(config, cand):
     cfg = settings(config)
     if not protected(cfg, cand.get('agent')):
         return []
+    pol = quota.validate_policy(config['quota_policy'])
+    profile = (config.get('models') or {}).get(cand.get('profile')) or {'agent': cand.get('agent')}
+    provider_key = cand.get('provider_key') or quota.provider_key_for(profile, pol)
     hits = []
     for w, info in (cand.get('windows') or {}).items():
-        burn = cfg['default_burn_pp_per_min'][w]
+        burn = default_burn_rate(cfg, cand.get('agent'), w, provider_key=provider_key)
         if window_trigger(cfg, w, info['remaining_pp'], info['minutes_to_reset'], burn)[2]:
             hits.append('%s 剩余 %.4g 点' % (w, info['remaining_pp']))
     if not hits:
@@ -629,31 +700,39 @@ def registered_incarnation(view):
 # Only a digit immediately before % is a progress exception; footer rows are checked separately.
 SHELL_PROMPT_OVER_UI = re.compile(r'^[❯➜](?:$|\s)|[#$>]$|(?<!\d)%$')
 LOOKS_LIKE_PROMPT = re.compile(r'(?:^[❯➜$#%](?:\s|$)|[#$%>]$)')
+AGY_RULE = re.compile(r'^─{20,}$')
+AGY_FOOTER = re.compile(
+    r'^(?:\? for shortcuts|esc to cancel)\s+'
+    r'(?:auto|plan|accept[- ]edits|default)\s+·\s+(?:Gemini|Claude)\s+\S+(?:\s+\S+)*'
+    r'(?:\s+·\s+(?:low|medium|high|xhigh|max))?$',
+    re.I,
+)
 
 
-def terminal_refusal(terminal, handle, registered):
+def terminal_refusal(terminal, handle, registered, agent='codex'):
     """Why Orca's record of this terminal cannot stand for the attempt's process, or None.
 
     orphaned only says the last renderer window graph does not hold this PTY at its recorded pane: a live worker in a
     tab the app never attached is orphaned from start to finish. The PTY is still there and written directly, so here
     the flag only raises the bar: the process Orca registered for the dispatch must be the one running now.
     """
+    prefix = cannot_confirm_prefix(agent)
     current = terminal.get('incarnationId')
     if not handle or terminal.get('handle') != handle:
-        return CANNOT_CONFIRM + '终端句柄与登记的不一致'
+        return prefix + '终端句柄与登记的不一致'
     if terminal.get('connected') is not True:
-        return CANNOT_CONFIRM + '终端未连接'
+        return prefix + '终端未连接'
     if terminal.get('writable') is not True:
-        return CANNOT_CONFIRM + '终端不可写'
+        return prefix + '终端不可写'
     if not current:
-        return CANNOT_CONFIRM + '终端没有 incarnationId'
+        return prefix + '终端没有 incarnationId'
     orphaned = terminal.get('orphaned')
     if orphaned is not True and orphaned is not False:
-        return CANNOT_CONFIRM + '终端 orphaned 字段缺失或无法识别'
+        return prefix + '终端 orphaned 字段缺失或无法识别'
     if registered and registered != current:
-        return CANNOT_CONFIRM + '终端进程已替换（orphaned=%s，登记的进程与当前不一致）' % str(orphaned).lower()
+        return prefix + '终端进程已替换（orphaned=%s，登记的进程与当前不一致）' % str(orphaned).lower()
     if orphaned and not registered:
-        return CANNOT_CONFIRM + '终端 orphaned=true，且 dispatch 没有登记进程可比对'
+        return prefix + '终端 orphaned=true，且 dispatch 没有登记进程可比对'
     return None
 
 
@@ -664,9 +743,10 @@ def codex_screen_decision(terminal, screen, handle, registered=None):
     content on screen, and reject shell prompts over any visible row above it. Metadata agentIdentity alone can survive
     failed bootstrap, so it is insufficient. registered: the incarnation Orca recorded at dispatch.
     """
+    prefix = cannot_confirm_prefix('codex')
     no = lambda why: dict(safe=False, reason=why, handle=handle)
-    cannot = lambda why: no(CANNOT_CONFIRM + why)
-    refused = terminal_refusal(terminal, handle, registered)
+    cannot = lambda why: no(prefix + why)
+    refused = terminal_refusal(terminal, handle, registered, agent='codex')
     if refused:
         return no(refused)
     identity = terminal.get('agentIdentity')
@@ -701,11 +781,74 @@ def codex_screen_decision(terminal, screen, handle, registered=None):
                 handle=handle, incarnation_id=terminal['incarnationId'])
 
 
+def agy_screen_decision(terminal, screen, handle, registered=None):
+    """Only a current rendered agy composer (top rule, empty '>', bottom rule, agy footer) proves an input line.
+
+    Derived from live Orca antigravity terminals (idle '? for shortcuts' and running 'esc to cancel' with
+    '<mode> · Gemini ...' footer). Fail closed on shell prompts, truncated frames, drafts, Codex UI, or stale frames.
+    """
+    prefix = cannot_confirm_prefix('antigravity')
+    no = lambda why: dict(safe=False, reason=why, handle=handle)
+    cannot = lambda why: no(prefix + why)
+    refused = terminal_refusal(terminal, handle, registered, agent='antigravity')
+    if refused:
+        return no(refused)
+    identity = terminal.get('agentIdentity')
+    if identity != 'antigravity':
+        return no('Antigravity 未运行：终端身份是 %s' % quota._safe(identity)) if identity else cannot('终端没有 Antigravity 身份记录')
+    if (screen.get('handle') != handle or screen.get('status') != 'running'
+            or screen.get('source') != 'screen' or not isinstance(screen.get('tail'), list)
+            or not all(isinstance(x, str) for x in screen['tail'])):
+        return cannot('读不到当前渲染屏幕')
+    rows = [x.strip() for x in screen['tail'] if x.strip()]
+    if not rows:
+        return cannot('当前屏幕没有内容')
+    if screen.get('draft'):
+        return no('当前输入框已有草稿，不能输入')
+    if len(rows) < 4:
+        return cannot('屏幕最底部像 shell 提示符' if LOOKS_LIKE_PROMPT.search(rows[-1]) else '屏幕内容不完整，缺少 Antigravity 输入框和页脚')
+    top_rule, composer, bottom_rule, footer = rows[-4], rows[-3], rows[-2], rows[-1]
+    if not AGY_FOOTER.match(footer):
+        return cannot('屏幕最底部不是 Antigravity 页脚，最后一行像 shell 提示符' if LOOKS_LIKE_PROMPT.search(footer)
+                      else '屏幕最底部不是 Antigravity 页脚')
+    if not AGY_RULE.match(top_rule) or not AGY_RULE.match(bottom_rule):
+        return cannot('屏幕上缺少 Antigravity 输入框边框')
+    if composer != '>':
+        return no('当前输入框已有草稿，不能输入') if composer.startswith('>') and len(composer) > 1 else cannot('屏幕上没有 Antigravity 空输入框')
+    # A crashed TUI leaves the cursor inside its own frame, so a prompt can be drawn over the rows above the composer.
+    if any(SHELL_PROMPT_OVER_UI.search(x) for x in rows[:-4]):
+        return cannot('输入框上方出现 shell 提示符')
+    return dict(safe=True, reason='当前 Antigravity 空输入框与页脚已确认，输入行不是 shell',
+                handle=handle, incarnation_id=terminal['incarnationId'])
+
+
+SCREEN_DECISIONS = dict(codex=codex_screen_decision, antigravity=agy_screen_decision)
+
+
+def supports_screen_check(agent):
+    return agent in SCREEN_DECISIONS
+
+
 class Backend:
+    """Every Orca call the guard makes for one dispatch.
+
+    A record may name the paired server its worker runs on (meta['environment'], from worker-start --on). Orca 1.4.264
+    keeps that worker's Run, Task and Dispatch on this Mac and relays by Dispatch ID, so the calls are placed per kind:
+    - by Dispatch ID (worker-show/-read/-stop, send --to dispatch:/run:), Run/Task level (task-list, task-update,
+      dispatch-show, worker-list --run) and this Mac's inbox: unchanged, on this Orca;
+    - by terminal handle (terminal show/read/send): with --environment, since a handle belongs to the server that
+      issued it.
+    Remote dispatches get no guard today (no quota data); this keeps the calls right for when one can be added.
+    """
     def __init__(self, config, meta, state=STATE, runner=None):
         self.config, self.meta, self.state = config, meta, Path(state)
         self.runner = runner or subprocess.run
         self.clock, self.sleep, self.monotonic = time.time, time.sleep, time.monotonic
+
+    def environment_args(self):
+        """--environment for commands addressed by a terminal handle of a worker on a paired server."""
+        environment = (self.meta or {}).get('environment')
+        return ['--environment', environment] if environment else []
 
     def command(self, args, check=True, timeout=30):
         proc = self.runner([ORCA, 'orchestration'] + args + ['--json', '--full'],
@@ -783,12 +926,15 @@ class Backend:
     def plan(self, takeover=True):
         """A target in another pool, or None with plan_detail saying why. takeover=False previews ordinary rules."""
         # Explicitly evaluate only normal task candidates, never escalation.
-        rule = self.config['tasks'][self.meta['kind']]
+        rule, _ = quota.task_rule(self.config, self.meta['kind'], self.clock())
+        pol = quota.validate_policy(self.config['quota_policy'])
+        current_profile = self.config['models'].get(self.meta.get('profile')) or {'agent': self.meta['agent']}
+        current_pool = quota.provider_key_for(current_profile, pol)
         self.plan_detail, self.target_stale = '', None
         failures = []
-        for name in dict.fromkeys((rule['primary'], rule['alternate'])):
+        for name in dict.fromkeys(rule[role] for role in quota.CHAIN_ROLES if rule.get(role)):
             profile = self.config['models'][name]
-            if profile['agent'] == self.meta['agent']:
+            if quota.provider_key_for(profile, pol) == current_pool:
                 continue
             flags = ['--preview'] if not takeover else (
                 ['--quota-guard-takeover', self.meta['dispatch_id']] if self.meta.get('dispatch_id') else [])
@@ -855,14 +1001,19 @@ class Backend:
             pass
         return read_message_delivery(message_id)
 
-    def codex_running(self, view):
+    def worker_running(self, view, agent=None):
+        agent = agent or (self.meta or {}).get('agent') or 'codex'
+        decision = SCREEN_DECISIONS.get(agent)
+        if decision is None:
+            return dict(safe=False, reason='%s worker 没有可靠的存活证据' % agent)
+        prefix = cannot_confirm_prefix(agent)
         handle = terminal_handle(view)
         if not handle:
-            return dict(safe=False, reason=CANNOT_CONFIRM + '终端句柄缺失')
+            return dict(safe=False, reason=prefix + '终端句柄缺失')
         try:
             frames = []
             for action in ('show', 'read'):
-                args = [ORCA, 'terminal', action, '--terminal', handle]
+                args = [ORCA, 'terminal', action, '--terminal', handle] + self.environment_args()
                 if action == 'read':
                     args += ['--screen', '--limit', '120']
                 proc = self.runner(args + ['--json'], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL)
@@ -870,20 +1021,27 @@ class Backend:
                 if proc.returncode or data.get('ok') is not True:
                     raise ValueError('terminal ' + action + ' failed')
                 frames.append((data.get('result') or {}).get('terminal') or {})
-            result = codex_screen_decision(frames[0], frames[1], handle, registered_incarnation(view))
-            # Refuse a replaced process, even when its new screen happens to look like Codex.
+            result = decision(frames[0], frames[1], handle, registered_incarnation(view))
+            # Refuse a replaced process, even when its new screen happens to look like the agent UI.
             registered = view.get('terminal') or {}
             if registered.get('incarnationId') and registered['incarnationId'] != frames[0].get('incarnationId'):
-                return dict(safe=False, reason=CANNOT_CONFIRM + '终端进程已替换', handle=handle)
+                return dict(safe=False, reason=prefix + '终端进程已替换', handle=handle)
             return result
         except Exception as exc:
-            return dict(safe=False, reason=CANNOT_CONFIRM + '读屏失败：' + type(exc).__name__, handle=handle)
+            return dict(safe=False, reason=prefix + '读屏失败：' + type(exc).__name__, handle=handle)
+
+    def codex_running(self, view):
+        return self.worker_running(view, agent='codex')
+
+    def agy_running(self, view):
+        return self.worker_running(view, agent='antigravity')
 
     def terminal_input(self, handle, text, retry_request=None):
         # No automatic resend. An explicit recovery must replay this exact receipt ID.
         if not text or delivery_input_text(text.split()[-1]) != text:
             raise ValueError('unsafe terminal fallback text')
-        args = [ORCA, 'terminal', 'send', '--terminal', handle, '--text', text, '--enter', '--wait-submit', '1']
+        args = ([ORCA, 'terminal', 'send', '--terminal', handle, '--text', text, '--enter', '--wait-submit', '1']
+                + self.environment_args())
         if retry_request:
             args += ['--retry-request', retry_request]
         proc = self.runner(args + ['--json'], capture_output=True, text=True, timeout=12, stdin=subprocess.DEVNULL)
@@ -1018,6 +1176,10 @@ class Backend:
                '--quota-guard-takeover', self.meta['dispatch_id']]
         if self.meta.get('coordinator'):
             cmd += ['--from', self.meta['coordinator']]
+        if self.meta.get('environment'):
+            # Orca's retry does not inherit placement. route.py refuses --on with --retry-of today, so a remote
+            # takeover fails closed instead of silently starting on this Mac.
+            cmd += ['--on', self.meta['environment']]
         for key, flag in [('budget_session','--budget-session'),('budget_weekly','--budget-weekly')]:
             if self.meta.get(key) is not None:
                 cmd += [flag, str(self.meta[key])]
@@ -1050,7 +1212,7 @@ class Guard:
         self.uncertain_since = None
         self.warned = set()
         self.finished = None
-        self.pool_lock = HandoffLock(self.state, meta['agent'])
+        self.pool_lock = HandoffLock(self.state, pool_lock_key(config, meta))
         # Set only when this guard itself issued worker-stop: nothing else explains a blocked Task.
         self.stop_sent = False
         self.degraded = None
@@ -1116,9 +1278,11 @@ class Guard:
             if name != self.phase_name:
                 self.phase_name, self.phase_at = name, self.b.clock()
             self.facts.update(extra)
-            write_private(self.state/(self.meta['dispatch_id']+'-phase.json'), json.dumps(
-                dict(self.facts, dispatch_id=self.meta['dispatch_id'], run_id=self.meta['run_id'],
-                     phase=name, at=self.phase_at, limit_seconds=self.phase_limit(name)), ensure_ascii=False))
+            payload = dict(self.facts, dispatch_id=self.meta['dispatch_id'], run_id=self.meta['run_id'],
+                           phase=name, at=self.phase_at, limit_seconds=self.phase_limit(name))
+            if self.meta.get('agent'):
+                payload['agent'] = self.meta['agent']
+            write_private(self.state/(self.meta['dispatch_id']+'-phase.json'), json.dumps(payload, ensure_ascii=False))
 
     def beat(self):
         """A failed heartbeat costs status a reading, never the guard its work."""
@@ -1132,21 +1296,26 @@ class Guard:
     def observe(self, view):
         self.facts['old_worker_stopped'] = is_stopped(view)
 
-    def protection_lost(self, pred, refresh=None):
+    def protection_lost(self, pred, refresh=None, agy_status=None):
         now = self.b.clock()
         if self.invalid_since is None:
             self.invalid_since = now
             self.degraded = dict(since=now, reasons=pred['reasons'])
             self.beat()
             reasons = '；'.join(map(str, pred['reasons'])) or '无可用快照'
+            if self.meta.get('agent') == 'antigravity' and agy_status:
+                reasons += '；agy 额度状态：' + str(agy_status)
             if refresh:
                 reasons += '；刷新结果：' + quota.describe_refresh(refresh)
             self.b.log('额度保护降级：' + reasons)
             self.notice_once('protection_degraded', '额度快照不可用（%s）：此期间额度守卫没有保护，%s 继续运行；数据恢复后自动继续判断，'
                              '连续超过 15 分钟仍不可用会再发 high 告警。' % (reasons, self.meta['dispatch_id']))
         if now - self.invalid_since > NO_DATA_ALERT_SECONDS:
-            self.alert_once('no_fresh_data', '连续超过 15 分钟额度快照不可用（account list 失败、读数过期或窗口缺失），'
-                            '未触发切换，worker 继续运行；此期间额度守卫没有保护。')
+            source_hint = ('agy /quota 或 account list 失败、读数过期或窗口缺失'
+                           if self.meta.get('agent') == 'antigravity'
+                           else 'account list 失败、读数过期或窗口缺失')
+            self.alert_once('no_fresh_data', '连续超过 15 分钟额度快照不可用（%s），'
+                            '未触发切换，worker 继续运行；此期间额度守卫没有保护。' % source_hint)
 
     def protection_restored(self):
         if self.invalid_since is None:
@@ -1173,7 +1342,7 @@ class Guard:
         if settled(view):
             return 'done'
         # A recovered uncertain start must not wait on screen evidence forever. Do this before quota/screen gates;
-        # no stop or takeover follows an expired request, even if the terminal still has its old Codex frame.
+        # no stop or takeover follows an expired request, even if the terminal still has its old UI frame.
         pending = self.pending_request()
         if start_unknown_view(view) and pending and self.b.clock() > pending['until']:
             return self.abandon('恢复交接请求已到期，未完成接手；请协调者核对旧 worker 和交接报告', True)
@@ -1193,12 +1362,18 @@ class Guard:
                 # A recorded uncertain start still has to reach the quota check below.
                 if why and why != START_UNKNOWN:
                     return self.abandon(why, False)
-        provider = quota.validate_policy(self.config['quota_policy'])['provider_keys'][self.meta['agent']]
+        if callable(snapshot):
+            # Lazy fetch avoids blocking settled/expired/uncertain checks behind a slow ~24s agy /quota refresh.
+            snapshot = snapshot()
+            self.beat()
+        pol = quota.validate_policy(self.config['quota_policy'])
+        current_profile = self.config['models'].get(self.meta.get('profile')) or {'agent': self.meta['agent']}
+        provider = quota.provider_key_for(current_profile, pol)
         current = snapshot.get('providers', {}).get(provider) or {}
-        pred = predict(self.config, self.meta['agent'], snapshot, self.b.clock(), self.samples)
+        pred = predict(self.config, self.meta['agent'], snapshot, self.b.clock(), self.samples, profile=current_profile)
         self.b.log(json.dumps(pred, ensure_ascii=False))
         if not pred['valid']:
-            self.protection_lost(pred, snapshot.get('refresh'))
+            self.protection_lost(pred, snapshot.get('refresh'), snapshot.get('agy_quota_status'))
             return 'continue'
         self.protection_restored()
         self.remember(current)
@@ -1248,6 +1423,21 @@ class Guard:
     def start_unknown_key(self):
         return 'start_unknown:' + self.meta['dispatch_id']
 
+    def probe_running(self, view):
+        agent = self.meta['agent']
+        if not supports_screen_check(agent):
+            return dict(safe=False, reason='%s worker 没有可靠的存活证据' % agent)
+        own = getattr(self.b, '__dict__', {})
+        if agent == 'codex' and hasattr(self.b, 'codex_running') and (
+                not hasattr(self.b, 'worker_running') or 'codex_running' in own):
+            return self.b.codex_running(view)
+        if agent == 'antigravity' and hasattr(self.b, 'agy_running') and (
+                not hasattr(self.b, 'worker_running') or 'agy_running' in own):
+            return self.b.agy_running(view)
+        if hasattr(self.b, 'worker_running'):
+            return self.b.worker_running(view, agent=agent)
+        return dict(safe=False, reason=cannot_confirm_prefix(agent) + '读屏接口不可用')
+
     def start_unknown_evidence(self, view, pred):
         """True: the attempt is confirmed running. False: stay out this round. None: not this state after all.
 
@@ -1262,21 +1452,22 @@ class Guard:
         if self.not_ours(view, task) != START_UNKNOWN:
             return None
         worker = view.get('worker') or {}
-        codex = self.meta['agent'] == 'codex'
-        if codex:
+        agent = self.meta['agent']
+        screen_supported = supports_screen_check(agent)
+        if screen_supported:
             try:
-                probe = self.b.codex_running(view)
+                probe = self.probe_running(view)
             except Exception as exc:
-                probe = dict(safe=False, reason=CANNOT_CONFIRM + type(exc).__name__)
+                probe = dict(safe=False, reason=cannot_confirm_prefix(agent) + type(exc).__name__)
         else:
-            probe = dict(safe=False, reason='%s worker 没有可靠的存活证据' % self.meta['agent'])
+            probe = dict(safe=False, reason='%s worker 没有可靠的存活证据' % agent)
         reason = probe.get('reason') or '不能确认 worker 正在运行'
         self.b.log('start_unknown evidence: %s' % json.dumps(dict(safe=bool(probe.get('safe')), reason=reason), ensure_ascii=False))
         if probe.get('safe'):
             self.facts['start_unknown'] = dict(stage=worker.get('stage'), evidence=reason)
             return True
         handle = terminal_handle(view) or '未知'
-        then = ('守卫继续监视，每轮重新读取证据，确认运行后自动进入交接。' if codex else
+        then = ('守卫继续监视，每轮重新读取证据，确认运行后自动进入交接。' if screen_supported else
                 '守卫继续监视，但不会自动交接。')
         message = ('额度已触发（%s），但 %s 启动结果不确定（Orca 记录 worker state=start_unknown，stage=%s）：%s。'
                    '未向 worker 发送任何内容，未停止 worker，未改 Task；%s'
@@ -1593,15 +1784,19 @@ class Guard:
             # What kept it from going in, if a read happened; only now is that the reason it was skipped.
             self.finish_delivery(self.delivery.get('screen_reason') or '已到输入截止时间，不再输入')
             return
+        agent = self.meta['agent']
+        if not supports_screen_check(agent):
+            self.finish_delivery('%s worker 不支持终端兜底读屏，不输入' % agent)
+            return
         try:
-            probe = self.b.codex_running(view)
+            probe = self.probe_running(view)
         except Exception as exc:
-            probe = dict(safe=False, reason=CANNOT_CONFIRM + type(exc).__name__)
+            probe = dict(safe=False, reason=cannot_confirm_prefix(agent) + type(exc).__name__)
         self.delivery['screen_reason'] = probe.get('reason')
         self.delivery['screen_checks'] = self.delivery.get('screen_checks', 0) + 1
         if not probe.get('safe'):
             # One bad read says little: a slow Orca or a passing frame. The next poll looks again.
-            self.delivery['screen_reason'] = probe.get('reason') or CANNOT_CONFIRM + '读屏没有给出结论'
+            self.delivery['screen_reason'] = probe.get('reason') or cannot_confirm_prefix(agent) + '读屏没有给出结论'
             self.delivery_record()
             return
         # Read-only screen/CLI calls may take time; ownership, report and deadline must still hold.
@@ -1740,13 +1935,14 @@ class Guard:
 
     def evidence_lost(self, view):
         """Why an uncertain start can no longer be said to be running, or None. Only asked at the end of the grace period."""
+        agent = self.meta['agent']
         try:
-            probe = self.b.codex_running(view)
+            probe = self.probe_running(view)
         except Exception as exc:
-            probe = dict(safe=False, reason=CANNOT_CONFIRM + type(exc).__name__)
+            probe = dict(safe=False, reason=cannot_confirm_prefix(agent) + type(exc).__name__)
         if probe.get('safe'):
             return None
-        return probe.get('reason') or CANNOT_CONFIRM + '读屏没有给出结论'
+        return probe.get('reason') or cannot_confirm_prefix(agent) + '读屏没有给出结论'
 
     def handoff(self, pred, target, original, before):
         handoff_path = self.state/(self.meta['dispatch_id']+'-handoff.md')
@@ -1942,9 +2138,10 @@ class Guard:
             return self.conclude(TAKEOVER_UNCERTAIN, why, (
                 '额度交接未确认完成：' + why + '守卫不重发、不杀进程，Task 保持 Orca 留下的状态（通常是 blocked），不要重发启动。'
                 '只读核对：orca orchestration worker-show --dispatch %s --json --full；'
-                'orca terminal read --terminal %s --screen --json。'
+                'orca terminal read --terminal %s --screen --json%s。'
                 '在运行就跟踪它，它会自己报告；确认没有运行且 quota_guard.py status 没有它的活动守卫后，才由唯一的重试操作者决定是否重试。'
-                % (new_dispatch, terminal or '<worker-show 里的终端句柄>')))
+                % (new_dispatch, terminal or '<worker-show 里的终端句柄>',
+                   ''.join(' ' + part for part in getattr(self.b, 'environment_args', list)()))))
         message = '已完成额度交接：%s (%s) → %s (%s)；同一 worktree，旧 worker 已确认退出。%s' % (
             self.meta['dispatch_id'], self.meta['profile'], new_dispatch, target,
             '接手判断用了过期的额度数据（年龄 %.1f 分钟），实际额度未核实。' % stale['age_minutes'] if stale else '')
@@ -2067,7 +2264,7 @@ def called_by_guard():
     return any(g.get('pid') == os.getppid() for g in active_guards(STATE))
 
 
-def takeover_refusal(dispatch, action, kind, complexity, args, config):
+def takeover_refusal(dispatch, action, kind, complexity, args, config, *, now=None):
     """Why this route.py call may not use stale quota, or None. Only a live guard, as direct parent, for its own Task."""
     try:
         meta = load_meta(dispatch, STATE)
@@ -2078,10 +2275,13 @@ def takeover_refusal(dispatch, action, kind, complexity, args, config):
         return '调用方不是 %s 的存活守卫' % quota._safe(dispatch)
     if meta.get('kind') != kind or meta.get('complexity') != complexity:
         return '任务类型或复杂度与守卫记录不符'
-    rule = config['tasks'][kind]
-    if args.profile not in (rule['primary'], rule['alternate']):
-        return '必须显式指定任务的 primary 或 alternate'
-    if config['models'][args.profile].get('agent') == meta.get('agent'):
+    rule, _ = quota.task_rule(config, kind, time.time() if now is None else now)
+    allowed = tuple(rule[role] for role in quota.CHAIN_ROLES if rule.get(role))
+    if args.profile not in allowed:
+        return '必须显式指定任务的 primary、alternate、alternate2 或 alternate3'
+    pol = quota.validate_policy(config['quota_policy'])
+    meta_profile = config['models'].get(meta.get('profile')) or {'agent': meta.get('agent')}
+    if quota.provider_key_for(config['models'][args.profile], pol) == quota.provider_key_for(meta_profile, pol):
         return '接手目标必须在其他账户池'
     if action == 'start' and (args.retry_of != dispatch or args.task != meta.get('task_id')):
         return 'start 必须是对该 dispatch 的重试'
@@ -2128,7 +2328,13 @@ def spawn_guard(meta, state=STATE):
         return dict(started=False, reason=str(exc))
 
 
+REMOTE_UNGUARDED = '远程 worker 无额度数据，不受守卫保护'
+
+
 def register_start(config, plan, args, receipt, context, state=STATE, started_at=None):
+    if getattr(args, 'on', None) or plan.get('host'):
+        # No quota for that machine's accounts: nothing to watch, so no guard and no claim of protection.
+        return dict(started=False, reason=REMOTE_UNGUARDED)
     cfg = settings(config)
     if not protected(cfg, plan['agent']):
         return dict(started=False, reason='disabled or unprotected account pool')
@@ -2168,6 +2374,7 @@ def register_start(config, plan, args, receipt, context, state=STATE, started_at
         return dict(started=False, reason='coordinator identity unavailable')
     meta = dict(dispatch_id=dispatch, task_id=result['taskId'], run_id=args.run,
                 kind=plan['kind'], complexity=plan['complexity'], profile=plan['profile'], agent=plan['agent'],
+                provider_key=provider_key_for_meta(config, dict(profile=plan['profile'], agent=plan['agent'])),
                 worktree='id:'+wid, worktree_path=path, coordinator=coordinator,
                 dispatch_started_at=time.time() if started_at is None else started_at,
                 coordinator_roots=recorded_roots(path, getattr(args, 'retry_of', None), state),
@@ -2220,8 +2427,23 @@ def guard_progress(record, state, now):
     dispatch = record.get('dispatch_id') or ''
     phase = _read_json(Path(state)/(dispatch+'-phase.json'))
     beat = _read_json(Path(state)/(dispatch+'-heartbeat.json'))
+    meta = _read_json(Path(state)/(dispatch+'.json'))
     view = dict(record, phase=phase.get('phase'), phase_age_seconds=None, last_heartbeat_age_seconds=None,
                 overdue=False, overdue_reasons=[], protection_degraded=beat.get('protection_degraded'))
+    if meta.get('agent') and 'agent' not in view:
+        view['agent'] = meta['agent']
+    if meta.get('profile') and 'profile' not in view:
+        view['profile'] = meta['profile']
+    if meta.get('provider_key') and 'provider_key' not in view:
+        view['provider_key'] = meta['provider_key']
+    elif (meta.get('profile') or meta.get('agent')) and 'provider_key' not in view:
+        try:
+            cfg_file = load_config(ROOT)
+            key = provider_key_for_meta(cfg_file, meta)
+            if key:
+                view['provider_key'] = key
+        except Exception:
+            pass
     if quota._num(phase.get('at')):
         view['phase_age_seconds'] = int(now - phase['at'])
         if phase.get('phase') not in FINAL_PHASES:
@@ -2285,7 +2507,8 @@ def watch(guard, meta, backend, load_config, fetch_snapshot):
             backend.config = config
             if not protected(guard.cfg, meta['agent']):
                 return 0
-            outcome = guard.tick(fetch_snapshot(quota.validate_policy(config['quota_policy'])))
+            pol = quota.validate_policy(config['quota_policy'])
+            outcome = guard.tick(lambda: fetch_snapshot(pol))
             errors = 0
             if outcome != 'continue':
                 backend.log('guard exit: ' + outcome)
@@ -2326,18 +2549,34 @@ def main(argv=None):
     if args.dry_run:
         meta = load_meta(args.dispatch,args.state_dir) if args.dispatch else None
         pol = quota.validate_policy(config['quota_policy'])
-        snap = quota.fetch_snapshot(pol)
-        pools = [meta['agent']] if meta else cfg['pools']
+        targets = []
+        if meta:
+            meta_profile = profile_for_meta(config, meta)
+            key = quota.provider_key_for(meta_profile, pol)
+            if key:
+                targets.append((key, meta['agent'], meta_profile))
+        else:
+            for pool in cfg['pools']:
+                base_key = pol['provider_keys'].get(pool)
+                if base_key:
+                    targets.append((base_key, pool, None))
+                    if base_key == 'antigravity':
+                        for group in quota.AGY_KNOWN_GROUPS:
+                            if group != quota.AGY_DEFAULT_GROUP:
+                                targets.append(('antigravity:' + group, pool, dict(agent=pool, quota_group=group)))
+        snap = quota.fresh_snapshot(pol, [k for k, _, _ in targets], refresher=None)
         report = dict(dry_run=True, enabled=cfg['enabled'], actions=[], predictions={})
-        for pool in pools:
-            report['predictions'][pool] = predict(config,pool,snap,time.time())
+        for key, pool, prof in targets:
+            report['predictions'][key] = predict(config, pool, snap, time.time(), profile=prof)
         if meta:
             b = Backend(config,meta,args.state_dir)
             report['worker'] = dict(settled=settled(b.show()))
             report['attempts'] = b.attempts()
             report['original_available'] = bool(b.original())
             report['target'] = b.plan(takeover=False) if report['original_available'] else None
-        report['actions'] = ['若有效数据触发且 Orca 记录启动结果不确定（worker state=start_unknown）：Codex 读屏确认在运行才继续，否则只告警一次、不碰 worker 和 Task；其他 agent 只告警',
+        screen_agents = (agent_label(meta['agent']) if meta and supports_screen_check(meta['agent'])
+                         else '/'.join(agent_label(a) for a in SCREEN_DECISIONS))
+        report['actions'] = ['若有效数据触发且 Orca 记录启动结果不确定（worker state=start_unknown）：%s 读屏确认在运行才继续，否则只告警一次、不碰 worker 和 Task；其他 agent 只告警' % screen_agents,
                              '若有效数据触发：取得账户池交接锁；Task 必须活跃、仍绑定本 dispatch 且没有结论（上一条确认过的 start_unknown 例外：Task 是 blocked，未绑定其他 dispatch），否则放弃且不通知 worker；确认原始任务、尝试数、其他池可派发目标、worktree 指纹（含 Git 子模块则只告警）',
                              '第一条消息之前再读一次 worker 和 Task（启动结果不确定的尝试还要重新读屏），不符就放弃或只告警；把此前已有的交接文件改名归档（守卫崩溃后恢复同一次交接时除外）',
                              '先通知 Run 交接进行中（含取消方法），再通知旧 dispatch 写带结束标记的交接文件并结束回合',
@@ -2351,7 +2590,8 @@ def main(argv=None):
     if not args.dispatch:
         parser.error('watch requires --dispatch (or use --dry-run for quota-only preview)')
     meta = load_meta(args.dispatch,args.state_dir)
-    if not cfg['enabled'] or meta['agent'] not in cfg['pools']:
+    if not cfg['enabled'] or meta['agent'] not in cfg['pools'] or meta.get('environment'):
+        # A remote worker's pool lives on that machine: this Mac's quota says nothing about it.
         return 0
     lock = DispatchLock(args.state_dir,args.dispatch)
     if not lock.acquire():
@@ -2359,9 +2599,12 @@ def main(argv=None):
         return 0
     b = Backend(config,meta,args.state_dir)
     guard = Guard(config,meta,b,args.state_dir)
+    def _meta_provider_key(pol):
+        return provider_key_for_meta(guard.config, meta, pol)
+
     try:
         return watch(guard, meta, b, lambda: load_config(ROOT),
-                     lambda pol: quota.fresh_snapshot(pol, [pol['provider_keys'].get(meta['agent'])],
+                     lambda pol: quota.fresh_snapshot(pol, [_meta_provider_key(pol)],
                                                       refresher=quota.refresh_usage_rpc))
     finally:
         lock.close()

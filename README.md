@@ -173,12 +173,18 @@ All settings live in `routes.json` (or the example template). They are reread on
 
 | Key | Purpose |
 | :--- | :--- |
-| `models.<profile>` | `agent` (Orca agent: `codex`, `claude`, …), `model` (model ID), `effort` / `hard_effort` (reasoning effort for normal / hard tasks; omit both when effort is embedded in the model ID), `enabled` |
-| `tasks.<kind>` | `primary` and `alternate` profile names, `effort`, `description` (used as the worker task title), optional `read_only: true` (worker told not to edit files) |
+| `models.<profile>` | `agent` (Orca agent: `codex`, `claude`, `antigravity`, …), `model` (model ID), `effort` / `hard_effort` (reasoning effort for normal / hard tasks; omit both when effort is embedded in the model ID), optional `quota_group` (selects an independent Antigravity bucket group), `enabled` |
+| `tasks.<kind>` | `primary` and `alternate` profile names, optional `alternate2` / `alternate3` ordered fallback tiers (used only after primary and alternate are unavailable; excluded from score comparison), `effort`, `description` (used as the worker task title), optional `read_only: true` (worker told not to edit files) |
+| `tasks.<kind>.alternate_mode` | `score` (default): compare primary and alternate by score when eligible. `fallback_only`: always pick an eligible primary without comparing against alternates, degrading down the chain only when unavailable |
+| `tasks.<kind>.trial_profiles` | List of enabled profiles allowed only via explicit `--profile`; never auto-selected and excluded from guard handoffs |
+| `tasks.<kind>.temporary_chain` | Optional time-bounded overlay (`until` UTC ISO-8601 deadline, plus optional `primary`, `alternate`, `alternate2`, `alternate3`, `alternate_mode`, `reason`; set a role to `null` to omit it). Automatically reverts to the base chain once expired |
 | `tasks.<kind>.alternate_capability_confirmed` | Set `false` when the alternate has not been verified to have the tools the task needs (e.g. browser). It then can never be auto-selected |
+| `remote_hosts.<alias>` | Paired remote Orca host entry (`environment`, `agents`, `quota_source: "manual"`, optional `label` and `environment_name`) used by `--on <alias>` |
 | `explicit_overrides.allowed_efforts` | Values accepted by `--effort` |
 | `quota_policy.reserves` | Per-agent reserve in percentage points for the coordinator's own use over one full window, e.g. `{"claude": {"session": 20, "weekly": 10}}`. Workers never dispatch into the effective reserve |
 | `quota_policy.reserve_scaling` | `prorated` (default): effective reserve = configured reserve × minutes to reset ÷ window minutes, so it shrinks as the reset approaches and quota is not locked up just before it resets. `fixed`: always deduct the full configured reserve |
+| `quota_policy.antigravity_agy_quota` | Optional cached fallback (`enabled: true`) that queries `agy -p /quota` when Orca omits Antigravity buckets. Unused windows (`100%` remaining with epoch reset) are normalized as full windows |
+| `quota_policy.min_remaining_pp_by_pool` | Optional raw remaining-percent floor per provider key (e.g. `antigravity:Claude and GPT models`) and window, checked before reserves |
 | `quota_policy.task_budget_points` | Minimum available points per window a candidate needs for `normal` / `hard` tasks. Overridable with `--budget-session` / `--budget-weekly` |
 | `quota_policy.capacity_factors` | Relative weight per agent for scoring. Illustrative only, not measured token capacity |
 | `quota_policy.windows` | Expected window length, time floor, and weight for `session` and `weekly` |
@@ -186,11 +192,12 @@ All settings live in `routes.json` (or the example template). They are reread on
 | `quota_policy.reset_horizon_minutes` | Optional, per agent and window, e.g. `{"codex": {"weekly": 4320}}`. For a provider that in practice resets earlier than its stated window, scoring uses min(minutes to reset, horizon) instead of the stated reset time. Window length validation and prorated reserves still use the real values. Leave unset when the provider resets on schedule |
 | `quota_policy.stale_after_seconds` | Quota data older than this is treated as unknown. Orca refreshes some providers only every few minutes (Codex was observed at about 8–9 minutes), so a limit below that marks them unknown much of the time |
 | `quota_policy.primary_first` | Keep an eligible primary whose weekly pace meets `min_weekly_pace_ratio`. Set pool-specific thresholds with `min_weekly_pace_ratio_by_pool` |
-| `quota_policy.session_headroom` | Minimum available 5-hour quota in percentage points for selected pools and each complexity. Use `by_kind` for task-specific values |
+| `quota_policy.session_headroom` | Minimum available 5-hour quota in percentage points for selected pools and each complexity. Use `by_kind` for task-specific values and optional `near_reset_burn_pp_per_min` to set the near-reset cap slope independently of the guard default |
+| `quota_policy.fast_mode` | Optional fast-tier toggle for configured agents. `mode: "conditional"` (default) enables fast tier when weekly pace and multiplied budget (`usage_multiplier`) are met; `mode: "always"` enables it whenever a local dispatch is launchable |
 | `tasks.<kind>.prefer_primary` | Keep the primary whenever it meets the quota checks, even when the alternate scores higher |
 | `tasks.<kind>.escalation` | Additional profile available with explicit `--profile` and subject to quota checks |
 | `models.<profile>.budget_multiplier` / `quota_cap_window` | Scale the task budget for a profile and optionally also require available quota in a model-specific sub-limit |
-| `quota_policy.quota_guard` / `restore_reminder` | Opt in to monitoring and cross-pool handoffs, or to a weekly reminder about restoring a pool's scoring weight |
+| `quota_policy.quota_guard` / `restore_reminder` | Opt in to monitoring and cross-pool handoffs (`pools` supports `codex` and `antigravity`, with optional `default_burn_pp_per_min_by_pool` keyed by agent or provider key), or to a weekly reminder about restoring a pool's scoring weight |
 | `jev` | Optional auto-classification; see below |
 
 **Tip:** Put a task's primary and alternate in **different account pools** (different `agent`). Two profiles in the same pool read the same quota, so the comparison always keeps the primary, and when the primary is short the alternate is short too; quota switching never takes effect.
@@ -199,16 +206,25 @@ Example values (budgets, factors, weights) are illustrative and not calibrated r
 
 ---
 
-## Quota Guard and Restore Reminders
+## Quota Guard, Remote Workers, and Trial Reporting
 
-Enable `quota_policy.quota_guard` for the account pools you want to monitor. For router-started workers in those pools, the guard checks projected session and weekly quota against the configured floor. An authorized cross-pool handoff requires a viable target, a complete worker handoff report, confirmed exit of the old worker, and a new routing check. Use these commands to inspect the guard.
+Enable `quota_policy.quota_guard` for the local account pools you want to monitor (such as `codex` and `antigravity`). For router-started workers in those pools, the guard checks projected session and weekly quota against the configured floor using measured burn rates or `default_burn_pp_per_min` / `default_burn_pp_per_min_by_pool` (which may target a specific provider key such as `antigravity:<quota_group>`). An authorized cross-pool handoff requires a viable target in a different pool or quota group, a complete worker handoff report, confirmed exit of the old worker, and a fresh routing check. Use these commands to inspect the guard:
 
 ```sh
 python3 scripts/quota_guard.py status
 python3 scripts/quota_guard.py --dry-run
 ```
 
-The 5-hour headroom check requires the larger of the task budget and the effective threshold after reserves. As reset approaches, the threshold is capped at projected burn before reset plus the guard's floor. The weekly budget still applies.
+The 5-hour headroom check requires the larger of the task budget and the effective threshold after reserves. As reset approaches, the threshold is capped at projected burn before reset (using `near_reset_burn_pp_per_min` when set, otherwise the guard's session burn rate) plus the guard's floor. The weekly budget still applies.
+
+To dispatch a worker to a paired remote Orca server listed in `remote_hosts`, pass `--on <host>`, an explicit `--profile` (whose agent is available on that host), and a remote `--worktree` (plus `--repo` when creating a new worktree). Remote dispatches never read local account pools, skip `fast_mode` and the local guard, and log to a separate `remote-usage-log.jsonl`.
+
+After a dispatch settles, you can record quota consumption and an optional acceptance verdict, then summarize trial vs. baseline outcomes:
+
+```sh
+python3 scripts/route.py settle --dispatch <DISPATCH_ID> --verdict pass --verdict-note "optional note"
+python3 scripts/route.py trial-report --since YYYY-MM-DD
+```
 
 Set `quota_policy.restore_reminder` when lowering a pool's scoring weight temporarily. If projected unused weekly quota reaches the configured thresholds, report `restore_reminder.first_in_window: true` to the user. Apply any resulting weight change manually. Use `plan --preview` to skip the usage refresh and leave the week's reminder available.
 

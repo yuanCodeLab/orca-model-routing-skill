@@ -4,16 +4,19 @@
   "models": {
     "profile_a": {"agent": "codex", "model": "replace-with-model-id-a", "effort": "medium", "hard_effort": "high", "enabled": true},
     "profile_b": {"agent": "claude", "model": "replace-with-model-id-b", "effort": "medium", "hard_effort": "high", "enabled": true},
+    "profile_c": {"_comment": "Optional fallback tier (alternate2/alternate3) in another pool.", "agent": "antigravity", "model": "replace-with-model-id-c", "effort": null, "enabled": true},
+    "profile_agy_group": {"_comment": "Optional quota_group selects a separate Antigravity quota bucket group.", "agent": "antigravity", "model": "replace-with-grouped-model-id", "effort": null, "quota_group": "Claude and GPT models", "enabled": false},
+    "profile_trial": {"_comment": "Manual-only trial profile when listed in a task's trial_profiles.", "agent": "antigravity", "model": "replace-with-trial-model-id", "effort": null, "enabled": true},
     "profile_external_alternate": {"_comment": "Enable only after verifying permissions for external or signed-in sites.", "agent": "claude", "model": "replace-with-external-model-id", "effort": "medium", "enabled": false},
     "profile_browser": {"_comment": "For model IDs that encode effort, leave effort null.", "agent": "antigravity", "model": "replace-with-browser-model-id", "effort": null, "enabled": false},
     "profile_escalation": {"_comment": "Multiply the task budget by budget_multiplier and require headroom in the named provider sub-limit.", "agent": "claude", "model": "replace-with-escalation-model-id", "effort": "high", "enabled": false, "budget_multiplier": 1.5, "quota_cap_window": "fableWeekly"}
   },
   "tasks": {
-    "feature": {"primary": "profile_a", "alternate": "profile_b", "effort": "medium", "description": "Implement a feature"},
-    "bugfix": {"primary": "profile_a", "alternate": "profile_b", "effort": "medium", "description": "Fix a defined defect"},
+    "feature": {"primary": "profile_a", "alternate": "profile_b", "alternate2": "profile_c", "trial_profiles": ["profile_trial"], "effort": "medium", "_comment": "alternate2/alternate3 are fallbacks used only after primary and alternate cannot run; trial_profiles require explicit --profile.", "description": "Implement a feature"},
+    "bugfix": {"primary": "profile_b", "alternate": "profile_a", "alternate2": "profile_c", "alternate_mode": "fallback_only", "effort": "medium", "_comment": "alternate_mode: 'score' (default) compares scores; 'fallback_only' keeps an eligible primary without comparing against alternates.", "description": "Fix a defined defect"},
     "review": {"primary": "profile_a", "alternate": "profile_b", "effort": "medium", "read_only": true, "description": "Review code"},
     "architecture": {"primary": "profile_a", "alternate": "profile_b", "effort": "medium", "read_only": true, "description": "Analyze architecture"},
-    "complex": {"primary": "profile_a", "alternate": "profile_b", "effort": "low", "hard_effort": "high", "escalation": "profile_escalation", "_comment": "Escalation is selectable explicitly with --profile and still passes quota checks.", "description": "Investigate a complex issue"},
+    "complex": {"primary": "profile_a", "alternate": "profile_b", "effort": "low", "hard_effort": "high", "escalation": "profile_escalation", "_comment": "Escalation is selectable explicitly with --profile and still passes quota checks. Optional temporary_chain ({until, primary, alternate, alternate2, alternate3, alternate_mode, reason}) overrides a task chain until its UTC ISO-8601 deadline.", "description": "Investigate a complex issue"},
     "bounded": {"primary": "profile_a", "alternate": "profile_b", "effort": "high", "description": "Complete a bounded implementation"},
     "mechanical": {"primary": "profile_a", "alternate": "profile_b", "effort": "low", "description": "Make a mechanical edit"},
     "browser": {"_comment": "Legacy kind with the same capability boundary as browser_external.", "primary": "profile_b", "alternate": "profile_external_alternate", "alternate_capability_confirmed": false, "prefer_primary": true, "browser_boundary": "external_logged_in", "forbidden_models": ["replace-with-model-id-a"], "description": "Verify an external browser flow"},
@@ -24,6 +27,16 @@
   },
   "constraints": {"max_attempts_per_task": 2},
   "explicit_overrides": {"allowed_efforts": ["low", "medium", "high", "xhigh"]},
+  "remote_hosts": {
+    "remote-host": {
+      "_comment": "Paired remote Orca environment for --on <alias>; remote dispatches require explicit --profile and remote --worktree and never read local quota.",
+      "label": "Example Remote Host",
+      "environment": "replace-with-paired-environment-id",
+      "environment_name": "example-host:17000",
+      "agents": ["codex", "claude"],
+      "quota_source": "manual"
+    }
+  },
   "jev": {"enabled": false, "model": "jev-latest", "min_confidence": 0.5},
   "quota_policy": {
     "enabled": true,
@@ -35,6 +48,12 @@
     "reserves": {},
     "_comment_reserve_scaling": "Prorated reserves shrink with time to reset. Fixed reserves deduct the full amount throughout the window.",
     "reserve_scaling": "prorated",
+    "antigravity_agy_quota": {
+      "_comment": "Optional cached fallback via `agy -p /quota` when Orca does not report Antigravity buckets.",
+      "enabled": false
+    },
+    "_comment_min_remaining_pp_by_pool": "Optional raw remaining-percent dispatch floor per provider key (e.g. {'antigravity:Claude and GPT models': {'session': 20, 'weekly': 15}}), checked before reserves.",
+    "min_remaining_pp_by_pool": {},
     "primary_first": {
       "_comment": "Keep an eligible primary when its weekly pace meets the pool override or the general threshold.",
       "enabled": true,
@@ -42,19 +61,32 @@
       "min_weekly_pace_ratio_by_pool": {"codex": 1.1}
     },
     "session_headroom": {
-      "_comment": "Require at least these available percentage points in the 5-hour window, subject to the near-reset cap and task budget.",
+      "_comment": "Require at least these available percentage points in the 5-hour window, subject to the near-reset cap (near_reset_burn_pp_per_min) and task budget.",
       "enabled": true,
       "pools": ["codex"],
       "normal": 15,
       "hard": 25,
+      "near_reset_burn_pp_per_min": 1.0,
       "by_kind": {"browser_check": {"normal": 8, "hard": 12}}
     },
+    "fast_mode": {
+      "_comment": "Optional fast-tier toggle for configured agents. mode: 'conditional' (default, requires weekly pace and doubled budget) or 'always'.",
+      "enabled": false,
+      "agents": ["codex"],
+      "mode": "conditional",
+      "usage_multiplier": 2,
+      "min_weekly_pace_ratio": 1.3
+    },
     "quota_guard": {
-      "_comment": "Opt in to monitor workers started by this router and allow a validated cross-pool handoff.",
+      "_comment": "Opt in to monitor workers started by this router (codex / antigravity) and allow a validated cross-pool handoff.",
       "enabled": false,
       "pools": ["codex"],
       "poll_seconds": 60,
       "default_burn_pp_per_min": {"session": 1.5, "weekly": 0.25},
+      "default_burn_pp_per_min_by_pool": {
+        "antigravity": {"session": 0.6, "weekly": 0.15},
+        "antigravity:Claude and GPT models": {"session": 3.0, "weekly": 1.5}
+      },
       "grace_minutes": 3,
       "floor_pp": 5,
       "delivery_fallback": {"enabled": false, "wait_seconds": 20}

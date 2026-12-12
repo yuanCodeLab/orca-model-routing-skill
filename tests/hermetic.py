@@ -13,6 +13,7 @@ _root = tempfile.mkdtemp(prefix='orca-routing-test-')
 atexit.register(shutil.rmtree, _root, ignore_errors=True)
 os.environ['ORCA_ROUTING_STATE_DIR'] = os.path.join(_root, 'state')
 os.environ['ORCA_USER_DATA_PATH'] = os.path.join(_root, 'no-orca')
+os.environ['ORCA_ROUTING_TEST_NO_AGY'] = '1'
 
 CONFIG_PATH = Path(__file__).resolve().parent / 'fixtures' / 'routes.test.json'
 

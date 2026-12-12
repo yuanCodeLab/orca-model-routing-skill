@@ -171,12 +171,18 @@ Orca 本身没有用于此的全局规则设置（已在 Orca 1.4.219 中核实�
 
 | 字段 | 作用 |
 | :--- | :--- |
-| `models.<档位>` | `agent`（Orca Agent：`codex`、`claude` 等）、`model`（模型 ID）、`effort` / `hard_effort`（normal / hard 任务的推理强度；推理强度已内嵌在模型 ID 时两者都省略）、`enabled` |
-| `tasks.<类型>` | `primary` 与 `alternate` 档位名、`effort`、`description`（用作 worker 任务标题）、可选 `read_only: true`（要求 worker 不修改文件） |
+| `models.<档位>` | `agent`（Orca Agent：`codex`、`claude`、`antigravity` 等）、`model`（模型 ID）、`effort` / `hard_effort`（normal / hard 任务的推理强度；推理强度已内嵌在模型 ID 时两者都省略）、可选 `quota_group`（指定独立的 Antigravity 额度分组）、`enabled` |
+| `tasks.<类型>` | `primary` 与 `alternate` 档位名、可选 `alternate2` / `alternate3` 多级兜底档（仅主备均不可用时依次回退，不参与打分比较）、`effort`、`description`（用作 worker 任务标题）、可选 `read_only: true`（要求 worker 不修改文件） |
+| `tasks.<类型>.alternate_mode` | `score`（默认）：主备合格时按分数对比；`fallback_only`：主选合格就直接选用，不与备选比分数，仅在不可用时按链逐级降级 |
+| `tasks.<类型>.trial_profiles` | 试用档位列表，仅允许通过 `--profile` 手动指定，不参与自动选路，也不会被守卫交接选中 |
+| `tasks.<类型>.temporary_chain` | 可选的限时临时覆盖链（含 UTC ISO-8601 截止时间 `until`，以及可选 `primary`/`alternate`/`alternate2`/`alternate3`/`alternate_mode`/`reason`；将某角色设为 `null` 可临时移除）。到期后自动失效并回退基础链 |
 | `tasks.<类型>.alternate_capability_confirmed` | 备选尚未验证具备任务所需工具（如浏览器）时设为 `false`，此时备选永远不会被自动选用 |
+| `remote_hosts.<别名>` | 已配对的远程 Orca 主机配置（`environment`、`agents`、`quota_source: "manual"`，可选 `label` 与 `environment_name`），供 `--on <别名>` 使用 |
 | `explicit_overrides.allowed_efforts` | `--effort` 允许的取值 |
 | `quota_policy.reserves` | 按 Agent 设置的预留（百分点），表示协调会话一个完整窗口的用量，如 `{"claude": {"session": 20, "weekly": 10}}`；worker 不会动用实际生效的预留 |
 | `quota_policy.reserve_scaling` | `prorated`（默认）：实际预留 = 配置预留 × 距重置分钟 ÷ 窗口分钟，越接近重置预留越少，避免临近重置时把额度白白锁死。`fixed`：全程扣除完整的配置预留 |
+| `quota_policy.antigravity_agy_quota` | 可选的 Antigravity 额度缓存回退（`enabled: true`）：当 Orca 未返回 Antigravity 分组时调用 `agy -p /quota` 并缓存；尚未使用的新窗口（100% 剩余且重置时间为 1970 epoch）会规范化为满额窗口 |
+| `quota_policy.min_remaining_pp_by_pool` | 可选的按额度键（如 `antigravity:Claude and GPT models`）和窗口设置的原始剩余百分点派发门槛，在扣除预留前校验 |
 | `quota_policy.task_budget_points` | normal / hard 任务在每个窗口至少需要的可派发点数；可用 `--budget-session` / `--budget-weekly` 单次覆盖 |
 | `quota_policy.capacity_factors` | 各 Agent 的打分相对权重；仅为示例，不是实测 token 容量 |
 | `quota_policy.windows` | `session` 与 `weekly` 窗口的预期长度、时间下限和权重 |
@@ -184,11 +190,12 @@ Orca 本身没有用于此的全局规则设置（已在 Orca 1.4.219 中核实�
 | `quota_policy.reset_horizon_minutes` | 可选，按 Agent 和窗口配置，例如 `{"codex": {"weekly": 4320}}`。适用于实际重置早于标称周期的服务：打分时用 min(距重置分钟, 该值) 代替标称的重置时间。窗口长度校验和按时间缩小的预留仍用真实值。按时重置的服务不要配置 |
 | `quota_policy.stale_after_seconds` | 超过该秒数的额度数据视为未知。Orca 对部分服务只隔几分钟刷新一次（实测 Codex 约 8–9 分钟），低于这个间隔会让它们经常被判为未知 |
 | `quota_policy.primary_first` | 主选额度合格且周额度节奏达到 `min_weekly_pace_ratio` 时保留主选。用 `min_weekly_pace_ratio_by_pool` 分账户池设置门槛 |
-| `quota_policy.session_headroom` | 按账户池和复杂度设置 5 小时窗口所需的最低可用额度，单位为百分点。用 `by_kind` 为指定任务覆盖门槛 |
+| `quota_policy.session_headroom` | 按账户池和复杂度设置 5 小时窗口所需的最低可用额度，单位为百分点。用 `by_kind` 为指定任务覆盖门槛，可选 `near_reset_burn_pp_per_min` 单独设置临近重置豁免斜率 |
+| `quota_policy.fast_mode` | 可选的快速模式开关。`mode: "conditional"`（默认）在周节奏和倍增预算（`usage_multiplier`）满足时开启；`mode: "always"` 在本地任务可派发时始终开启 |
 | `tasks.<kind>.prefer_primary` | 主选通过额度检查时优先使用，即使备选得分更高 |
 | `tasks.<kind>.escalation` | 用 `--profile` 显式选择升级档，仍须通过额度检查 |
 | `models.<profile>.budget_multiplier` / `quota_cap_window` | 调整档位的任务预算，并可要求模型专属额度子窗口也有足够余量 |
-| `quota_policy.quota_guard` / `restore_reminder` | 按需开启守卫监控和跨池交接，或设置恢复账户池评分权重的周额度提醒 |
+| `quota_policy.quota_guard` / `restore_reminder` | 按需开启守卫监控和跨池交接（`pools` 支持 `codex` 与 `antigravity`，可用 `default_burn_pp_per_min_by_pool` 按 Agent 或完整额度键配置默认消耗率），或设置恢复账户池评分权重的周额度提醒 |
 | `jev` | 可选的自动分类，见下文 |
 
 **建议**：主选与备选尽量放在**不同的账户池**（不同 `agent`）。同一账户池的两个档位读取的是同一份额度，比较结果永远是主选，主选不足时备选也必然不足，额度切换不会生效。
@@ -197,16 +204,25 @@ Orca 本身没有用于此的全局规则设置（已在 Orca 1.4.219 中核实�
 
 ---
 
-## 额度守卫和恢复提醒
+## 额度守卫、远程 Worker 与试用汇总
 
-在 `quota_policy.quota_guard` 中开启守卫并指定要监控的账户池。由路由器启动的 worker 会接受 5 小时和周额度的消耗预测。已授权的跨池交接需要有额度合格的接手档、完整的交接报告、旧 worker 的退出证据，以及新一次路由复核。使用以下命令查看守卫状态和额度预测。
+在 `quota_policy.quota_guard` 中开启守卫并指定要监控的本地账户池（支持 `codex` 与 `antigravity`）。由路由器启动的 worker 会结合实测速率或默认消耗率（`default_burn_pp_per_min` / `default_burn_pp_per_min_by_pool`，后者可精确到 `antigravity:<quota_group>` 额度键）预测 5 小时和周额度余量。已授权的跨池交接需要有另一账户池/分组中额度合格的接手档、完整的交接报告、旧 worker 的退出证据，以及新一次路由复核。使用以下命令查看守卫状态和额度预测：
 
 ```sh
 python3 scripts/quota_guard.py status
 python3 scripts/quota_guard.py --dry-run
 ```
 
-扣除预留后，5 小时窗口的可用额度至少要达到任务预算与实际余量门槛中的较大值。临近重置时，门槛最多为重置前预计消耗加上守卫的余量底线。周额度预算仍须满足。
+扣除预留后，5 小时窗口的可用额度至少要达到任务预算与实际余量门槛中的较大值。临近重置时，门槛最多为重置前预计消耗（优先使用 `near_reset_burn_pp_per_min`，未设置时沿用守卫的 session 默认消耗率）加上守卫的余量底线。周额度预算仍须满足。
+
+向 `remote_hosts` 中已配对的远程 Orca 主机派发 worker 时，需传入 `--on <主机别名>`、显式 `--profile`（其 Agent 在该主机可用）以及远程 `--worktree`（新建 worktree 时还需 `--repo`）。远程派发不读取本机额度池、不启用 `fast_mode` 和本地守卫，并单独记录到 `remote-usage-log.jsonl`。
+
+任务结束后可登记额度消耗与验收结论，并按日期汇总试用与基线表现：
+
+```sh
+python3 scripts/route.py settle --dispatch <DISPATCH_ID> --verdict pass --verdict-note "可选备注"
+python3 scripts/route.py trial-report --since YYYY-MM-DD
+```
 
 临时调低账户池的评分权重时，可配置 `quota_policy.restore_reminder`。预计周额度富余达到配置条件时，将结果中的 `restore_reminder.first_in_window: true` 转告用户，由用户决定是否手动恢复权重。用 `plan --preview` 跳过额度刷新，并保留本周提醒机会。
 

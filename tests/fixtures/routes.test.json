@@ -13,6 +13,14 @@
     "terra_medium": {"agent": "codex", "model": "test-terra", "effort": "medium", "hard_effort": "high", "enabled": true},
     "terra_low": {"agent": "codex", "model": "test-terra", "effort": "low", "hard_effort": "medium", "enabled": true},
     "gemini": {"agent": "antigravity", "model": "test-gemini-high", "effort": null, "enabled": true},
+    "neon_high": {"agent": "antigravity", "model": "test-neon-high", "effort": null, "enabled": true},
+    "neon_xhigh": {"agent": "antigravity", "model": "test-neon-xhigh", "effort": null, "enabled": true},
+    "carbon_high": {"agent": "antigravity", "model": "test-carbon-high", "effort": null, "enabled": true},
+    "hydrogen_medium": {"agent": "antigravity", "model": "test-hydrogen-medium", "effort": null, "enabled": true},
+    "hydrogen_high": {"agent": "antigravity", "model": "test-hydrogen-high", "effort": null, "enabled": true},
+    "agy_opus_high": {"agent": "antigravity", "model": "test-agy-opus-high", "effort": null, "quota_group": "Claude and GPT models", "enabled": true},
+    "agy_sonnet_high": {"agent": "antigravity", "model": "test-agy-sonnet-high", "effort": null, "quota_group": "Claude and GPT models", "enabled": true},
+    "astra": {"agent": "codex", "model": "test-astra", "effort": "high", "hard_effort": "xhigh", "enabled": true},
     "fable_high": {"agent": "claude", "model": "test-fable", "effort": "high", "enabled": true, "budget_multiplier": 2, "quota_cap_window": "fableWeekly"}
   },
   "tasks": {
@@ -31,6 +39,15 @@
   },
   "constraints": {"max_attempts_per_task": 2},
   "explicit_overrides": {"allowed_efforts": ["low", "medium", "high", "xhigh", "max"]},
+  "remote_hosts": {
+    "remote-host": {
+      "label": "Remote Host",
+      "environment": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "environment_name": "remote-host.example:17000",
+      "agents": ["codex", "claude", "antigravity"],
+      "quota_source": "manual"
+    }
+  },
   "quota_policy": {
     "enabled": true,
     "source": {"command": ["orca", "account", "list", "--json"], "timeout_seconds": 10, "max_output_bytes": 2097152},
@@ -52,6 +69,7 @@
     "fast_mode": {"enabled": true, "agents": ["codex"], "usage_multiplier": 2, "min_weekly_pace_ratio": 1.3},
     "primary_first": {"enabled": true, "min_weekly_pace_ratio": 1.3, "min_weekly_pace_ratio_by_pool": {"codex": 0}, "_comment": "Synthetic per-pool pace override."},
     "codex_session_log": {"enabled": true, "resets_at_tolerance_seconds": 60, "max_files": 3, "tail_bytes": 262144, "max_line_bytes": 16384},
-    "quota_guard": {"enabled": true, "pools": ["codex"], "poll_seconds": 60, "default_burn_pp_per_min": {"session": 1.5, "weekly": 0.25}, "rate_window_minutes": 10, "rate_min_dt_minutes": 3, "rate_min_delta_pp": 2, "grace_minutes": 3, "floor_pp": 5, "handoff_spacing_minutes": 2, "delivery_fallback": {"enabled": true, "wait_seconds": 20}}
+    "antigravity_agy_quota": {"enabled": true},
+    "quota_guard": {"enabled": true, "pools": ["codex"], "poll_seconds": 60, "default_burn_pp_per_min": {"session": 1.5, "weekly": 0.25}, "default_burn_pp_per_min_by_pool": {"antigravity": {"session": 0.6, "weekly": 0.15}, "antigravity:Claude and GPT models": {"session": 3.25, "weekly": 1.63}}, "rate_window_minutes": 10, "rate_min_dt_minutes": 3, "rate_min_delta_pp": 2, "grace_minutes": 3, "floor_pp": 5, "handoff_spacing_minutes": 2, "delivery_fallback": {"enabled": true, "wait_seconds": 20}}
   }
 }
