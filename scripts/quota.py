@@ -121,6 +121,18 @@ def _agy_group_for_key(key):
     return None
 
 
+def _parse_iso_deadline(until, field):
+    try:
+        if not isinstance(until, str) or 'T' not in until:
+            raise ValueError
+        deadline = datetime.fromisoformat(until[:-1] + '+00:00' if until.endswith('Z') else until)
+        if deadline.utcoffset() is None:
+            raise ValueError
+        return deadline.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        raise PolicyError('%s.until 必须是带时区的 ISO 时间。' % field) from None
+
+
 def task_rule(config, kind, now):
     """Return the effective rule and its optional plan notice at a single routing instant."""
     rule = config['tasks'][kind]
@@ -133,16 +145,7 @@ def task_rule(config, kind, now):
     unknown = temporary.keys() - {*PROFILE_ROLES, 'alternate_mode', 'until', 'reason'}
     if unknown:
         raise PolicyError('%s 包含未知键：%s。' % (field, '、'.join(sorted(unknown))))
-    until = temporary.get('until')
-    try:
-        if not isinstance(until, str) or 'T' not in until:
-            raise ValueError
-        deadline = datetime.fromisoformat(until[:-1] + '+00:00' if until.endswith('Z') else until)
-        if deadline.utcoffset() is None:
-            raise ValueError
-        deadline = deadline.astimezone(timezone.utc)
-    except (OverflowError, ValueError):
-        raise PolicyError('%s.until 必须是带时区的 ISO 时间。' % field) from None
+    deadline = _parse_iso_deadline(temporary.get('until'), field)
     active = now < deadline.timestamp()
     utc = deadline.isoformat().replace('+00:00', 'Z')
     reason = temporary.get('reason')
@@ -225,8 +228,45 @@ def _nonneg(value, label, hi=None):
     return float(value)
 
 
-def validate_policy(policy):
+def _validate_temporary_capacity_factors(policy, base_factors, now):
+    """Return (effective_factors, notice_or_None) for optional quota_policy.temporary_capacity_factors."""
+    if 'temporary_capacity_factors' not in policy:
+        return dict(base_factors), None
+    temporary = policy['temporary_capacity_factors']
+    field = 'quota_policy.temporary_capacity_factors'
+    if not isinstance(temporary, dict):
+        raise PolicyError('%s 必须是对象。' % field)
+    unknown = temporary.keys() - {'until', 'reason', 'factors'}
+    if unknown:
+        raise PolicyError('%s 包含未知键：%s。' % (field, '、'.join(sorted(unknown))))
+    deadline = _parse_iso_deadline(temporary.get('until'), field)
+    reason = temporary.get('reason')
+    if 'reason' in temporary and not isinstance(reason, str):
+        raise PolicyError('%s.reason 必须是字符串。' % field)
+    raw_factors = temporary.get('factors')
+    if not isinstance(raw_factors, dict) or not raw_factors:
+        raise PolicyError('%s.factors 必须是非空对象。' % field)
+    parsed_factors = {}
+    overrides = {}
+    for agent, value in raw_factors.items():
+        if agent not in base_factors:
+            raise PolicyError('%s.factors 包含未在 capacity_factors 中定义的池：%s。' % (field, agent))
+        num = _nonneg(value, 'temporary_capacity_factors.factors.' + agent)
+        if num <= 0:
+            raise PolicyError('%s.factors.%s 必须为正。' % (field, agent))
+        parsed_factors[agent] = value
+        overrides[agent] = num
+    active = now < deadline.timestamp()
+    utc = deadline.isoformat().replace('+00:00', 'Z')
+    notice = dict(active=active, until=utc, reason=reason, factors=parsed_factors)
+    if not active:
+        return dict(base_factors), dict(notice, message='临时权重已过期，可清理。')
+    return dict(base_factors, **overrides), notice
+
+
+def validate_policy(policy, *, now=None):
     """Return a normalized copy or raise PolicyError. Read afresh on every call."""
+    now = time.time() if now is None else now
     if not isinstance(policy, dict):
         raise PolicyError('缺少 quota_policy。')
     src = policy.get('source') or {}
@@ -258,10 +298,14 @@ def validate_policy(policy):
     fast_mode = policy.get('fast_mode') or {}
     if not isinstance(fast_mode, dict) or fast_mode.get('mode', 'conditional') not in ('conditional', 'always'):
         raise PolicyError('quota_policy.fast_mode.mode 只能是 conditional/always。')
+    base_factors = {}
     for agent, value in (policy.get('capacity_factors') or {}).items():
         if _nonneg(value, 'capacity_factors.' + agent) <= 0:
             raise PolicyError('capacity_factors.%s 必须为正。' % agent)
-        out['factors'][agent] = float(value)
+        base_factors[agent] = float(value)
+    out['base_factors'] = base_factors
+    out['factors'], out['temporary_capacity_factors'] = _validate_temporary_capacity_factors(
+        policy, base_factors, now)
     out['horizons'] = {}
     for agent, per in (policy.get('reset_horizon_minutes') or {}).items():
         if not isinstance(per, dict):
@@ -1753,7 +1797,7 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
     clock = clock or time.time
     now = clock() if now is None else now
     validate_trial_profiles(config, now=now)
-    pol = validate_policy(config.get('quota_policy'))
+    pol = validate_policy(config.get('quota_policy'), now=now)
     rule, temporary = task_rule(config, kind, now)
     active = temporary is not None and temporary['active']
     if explicit_profile:
@@ -1763,7 +1807,8 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
         names = [(rule[role], role) for role in CHAIN_ROLES if rule.get(role)]
     # An explicit trial still needs quota checks even when ordinary routing is fixed.
     policy_enabled = pol['enabled'] or bool(names and names[0][1] == 'trial')
-    result = dict(policy_enabled=policy_enabled, candidates=[], source=None, selection=None)
+    result = dict(policy_enabled=policy_enabled, candidates=[], source=None, selection=None,
+                  temporary_capacity_factors=pol['temporary_capacity_factors'])
     if not names:
         why = '当前任务没有配置可自动选择的档位。'
         result['selection'] = dict(selected=None, blocked_code='no_candidate', blocked_reason=why,
@@ -1819,11 +1864,16 @@ def select(config, kind, complexity, budget_override=None, explicit_profile=None
 
 
 def restore_reminder(pol, snap, now_ms):
-    """Whether a lowered capacity factor is wasting this weekly window. Read-only, never affects routing."""
+    """Whether a lowered base capacity factor is wasting this weekly window.
+
+    Read-only, never affects routing, and always judges by base capacity_factors
+    (unaffected by temporary_capacity_factors).
+    """
     cfg = pol['reminder']
     if not cfg['enabled']:
         return dict(active=False, reason='restore_reminder 未启用')
-    agent, factor = cfg['agent'], pol['factors'].get(cfg['agent'])
+    base_factors = pol.get('base_factors', pol['factors'])
+    agent, factor = cfg['agent'], base_factors.get(cfg['agent'])
     if factor is None or factor >= cfg['restore_factor']:
         return dict(active=False, reason='%s 权重已是恢复值' % agent)
     prov = (snap or {}).get('providers', {}).get(pol['provider_keys'].get(agent)) if (snap or {}).get('ok') else None

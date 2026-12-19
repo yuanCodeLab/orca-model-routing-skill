@@ -185,6 +185,7 @@ Orca 本身没有用于此的全局规则设置（已在 Orca 1.4.219 中核实�
 | `quota_policy.min_remaining_pp_by_pool` | 可选的按额度键（如 `antigravity:Claude and GPT models`）和窗口设置的原始剩余百分点派发门槛，在扣除预留前校验 |
 | `quota_policy.task_budget_points` | normal / hard 任务在每个窗口至少需要的可派发点数；可用 `--budget-session` / `--budget-weekly` 单次覆盖 |
 | `quota_policy.capacity_factors` | 各 Agent 的打分相对权重；仅为示例，不是实测 token 容量 |
+| `quota_policy.temporary_capacity_factors` | 可选的限时权重覆盖（`until` 为带时区的 ISO-8601 截止时间，`factors` 的键须为 `capacity_factors` 中已有的池、值为正数，可选 `reason`）。到期后自动恢复基础权重；`restore_reminder` 始终按基础权重判断 |
 | `quota_policy.windows` | `session` 与 `weekly` 窗口的预期长度、时间下限和权重 |
 | `quota_policy.unknown_policy.primary_without_reserve` | `block`（模板值）或 `allow`：无预留的主选额度未知时是否仍可启动 |
 | `quota_policy.reset_horizon_minutes` | 可选，按 Agent 和窗口配置，例如 `{"codex": {"weekly": 4320}}`。适用于实际重置早于标称周期的服务：打分时用 min(距重置分钟, 该值) 代替标称的重置时间。窗口长度校验和按时间缩小的预留仍用真实值。按时重置的服务不要配置 |

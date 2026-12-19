@@ -45,6 +45,7 @@
     "max_future_skew_seconds": 60,
     "provider_keys": {"codex": "codex", "claude": "claude", "antigravity": "antigravity"},
     "capacity_factors": {"codex": 1, "claude": 1, "antigravity": 1},
+    "_comment_temporary_capacity_factors": "Optional temporary_capacity_factors ({until, factors, reason}) overrides same-named capacity_factors keys until its UTC ISO-8601 deadline (timezone required), e.g. {'until': '2026-01-01T00:00:00Z', 'factors': {'antigravity': 2}, 'reason': 'use quota before reset'}. factors keys must exist in capacity_factors and be positive numbers. After the deadline the base values apply again and plan reports it as expired; remove the key to clean up. restore_reminder always judges by base capacity_factors.",
     "reserves": {},
     "_comment_reserve_scaling": "Prorated reserves shrink with time to reset. Fixed reserves deduct the full amount throughout the window.",
     "reserve_scaling": "prorated",

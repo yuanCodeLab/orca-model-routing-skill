@@ -187,6 +187,7 @@ All settings live in `routes.json` (or the example template). They are reread on
 | `quota_policy.min_remaining_pp_by_pool` | Optional raw remaining-percent floor per provider key (e.g. `antigravity:Claude and GPT models`) and window, checked before reserves |
 | `quota_policy.task_budget_points` | Minimum available points per window a candidate needs for `normal` / `hard` tasks. Overridable with `--budget-session` / `--budget-weekly` |
 | `quota_policy.capacity_factors` | Relative weight per agent for scoring. Illustrative only, not measured token capacity |
+| `quota_policy.temporary_capacity_factors` | Optional time-bounded weight override (`until` ISO-8601 deadline with timezone, `factors` keyed by existing `capacity_factors` pools with positive values, optional `reason`). Reverts to the base weights once expired; `restore_reminder` always uses the base weights |
 | `quota_policy.windows` | Expected window length, time floor, and weight for `session` and `weekly` |
 | `quota_policy.unknown_policy.primary_without_reserve` | `block` (shown in the template) or `allow`: whether an unknown-quota primary without a reserve may still launch |
 | `quota_policy.reset_horizon_minutes` | Optional, per agent and window, e.g. `{"codex": {"weekly": 4320}}`. For a provider that in practice resets earlier than its stated window, scoring uses min(minutes to reset, horizon) instead of the stated reset time. Window length validation and prorated reserves still use the real values. Leave unset when the provider resets on schedule |

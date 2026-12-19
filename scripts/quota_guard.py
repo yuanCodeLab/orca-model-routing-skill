@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -365,6 +366,10 @@ def measured_burn(cfg, window, latest, samples, tolerance_ms):
     Log and Orca readings of one moment can differ, so only one source is compared.
     """
     win = latest.get(window)
+    if not isinstance(win, dict) or not quota._num(win.get('resetsAt')):
+        # An unstarted window (usedPercent=0, resetsAt=null, accepted by quota._window) has no consumption
+        # to measure and no reset to match samples against: the default rate applies.
+        return None
     oldest, oldest_dt = None, 0
     for sample in samples or ():
         if sample.get('data_source', quota.SOURCE_ORCA) != latest.get('data_source', quota.SOURCE_ORCA):
@@ -457,7 +462,12 @@ def predict(config, agent, snapshot, now, samples=None, profile=None):
         measured = measured_burn(cfg, w, prov, samples, tolerance_ms)
         burn = default_burn_rate(cfg, agent, w, provider_key=provider_key) if measured is None else measured
         remaining = 100 - win['usedPercent']
-        to_reset = (win['resetsAt'] - now * 1000) / 60000
+        if quota._num(win.get('resetsAt')):
+            to_reset = (win['resetsAt'] - now * 1000) / 60000
+        else:
+            # Only an unstarted 0%-used window gets here with resetsAt=null (partial usage without a reset is
+            # already unknown). Same rule as the router: a full window, so it is never reset-exempt.
+            to_reset = probe['windows'][w]['minutes_to_reset']
         projected, reset_exempt, triggered = window_trigger(cfg, w, remaining, to_reset, burn)
         result['windows'][w] = dict(remaining_pp=remaining, burn_pp_per_min=burn,
                                     burn_source='default' if measured is None else 'measured',
@@ -1328,6 +1338,8 @@ class Guard:
         self.rearm('no_fresh_data')
 
     def remember(self, current):
+        if not quota._num(current.get('updatedAt')):
+            return  # Only valid readings come here; one without a time could not pace anything.
         known = {s.get('updatedAt') for s in self.samples}
         if current.get('updatedAt') not in known:
             self.samples.append(current)
@@ -2496,6 +2508,19 @@ def restore_reminder_status():
         return dict(active=False, reason='读取失败：%s' % type(exc).__name__)
 
 
+def error_frames(exc, limit=5):
+    """The last frames of exc on one log line, innermost source line last, so a swallowed error can be located."""
+    try:
+        frames = traceback.extract_tb(exc.__traceback__)[-limit:]
+        if not frames:
+            return ''
+        path = ' -> '.join('%s:%s %s' % (os.path.basename(f.filename), f.lineno, f.name) for f in frames)
+        code = (frames[-1].line or '').replace('\n', ' ').strip()
+        return ' | at ' + path + (': ' + code if code else '')
+    except Exception:
+        return ''
+
+
 def watch(guard, meta, backend, load_config, fetch_snapshot):
     """Poll until the attempt ends. Repeated errors alert, then end, so silence never means protected."""
     errors = 0
@@ -2514,7 +2539,7 @@ def watch(guard, meta, backend, load_config, fetch_snapshot):
                 backend.log('guard exit: ' + outcome)
                 return 0 if outcome in ('done', 'handoff', 'abandoned') else 1
         except Exception as exc:
-            backend.log('guard error: ' + repr(exc))
+            backend.log('guard error: ' + repr(exc) + error_frames(exc))
             errors += 1
             message = None
             if guard.finished:

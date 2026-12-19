@@ -27,9 +27,17 @@ This skill provides reusable task-routing guidance and scripts. Its checked-in [
 - For paired remote Orca hosts configured under `remote_hosts`, pass `--on <host>`, an explicit `--profile`, and a remote `--worktree` (plus `--repo` for `new-child`/`new-top-level`). Remote dispatches never read local quota, skip `fast_mode` and the local guard, and log separately to `remote-usage-log.jsonl`.
 - Jev is optional and disabled in the template. Use TypeSafe credentials for automatic classification and keep credentials in private user configuration.
 
+### Temporary capacity factors (`temporary_capacity_factors`)
+
+- Purpose: temporarily change the scoring weight of some pools without editing the base `quota_policy.capacity_factors`, for example to use up a pool's quota before its reset.
+- Format: `quota_policy.temporary_capacity_factors` is `{until, factors, reason?}`. `until` is an ISO-8601 time with a timezone; `factors` is a non-empty object whose keys must already exist in `capacity_factors` and whose values are positive numbers; `reason` is an optional string. Invalid values block `plan`/`start` with `policy_invalid`, even after the deadline.
+- While the current time is before `until`, `plan`, `start`, and quota-guard handoffs score with the overridden weights (unlisted pools keep their base value). `plan` reports `temporary_capacity_factors` and prefixes the selection reason with the UTC deadline.
+- At or after `until` the base `capacity_factors` apply again and routing is identical to having no override; `plan` still reports the block as inactive and notes that it can be cleaned up. Remove the key by hand to clean up; leaving an expired block in place does not affect routing.
+- `restore_reminder` always judges by the base `capacity_factors` and ignores any temporary override.
+
 ## Opt-in quota guard
 
-- `quota_policy.quota_guard` monitors local dispatches started by this router in configured pools (such as `codex` and `antigravity`), with optional per-pool or per-provider-key burn rates (`default_burn_pp_per_min_by_pool`). An authorized cross-pool handoff requires a viable target in another pool/group, a complete worker handoff report, confirmed exit of the old worker, and a fresh routing check. Keep the worker's context entry available until it settles.
+- `quota_policy.quota_guard` monitors local dispatches started by this router in configured pools (such as `codex` and `antigravity`), with optional per-pool or per-provider-key burn rates (`default_burn_pp_per_min_by_pool`). An authorized cross-pool handoff requires a viable target in another pool/group, a complete worker handoff report, confirmed exit of the old worker, and a fresh routing check. Keep the worker's context entry available until it settles. A window that has not started yet (0% used, no reset time) is predicted with the default burn rate and a full window until reset, so it never counts as near reset; a partly used window without a reset time stays unknown. Errors the guard swallows are logged on one line with their last stack frames.
 - Inspect monitoring and handoff status with `python3 scripts/quota_guard.py status`. Use `python3 scripts/quota_guard.py --dry-run` to inspect current predictions without starting a monitor or mutating worker state.
 - `restore_reminder` can flag when projected unused weekly quota supports restoring a configured scoring weight. Surface `first_in_window: true` to the user. Weight changes are manual.
 

@@ -45,7 +45,7 @@ def explain(config):
         '仅 route.py 启动且守卫成功注册的受保护账户池任务可在运行中额度交接；不拦截其他 worker。',
         '参与比较的候选数据过期或 status=error 时先请 Orca 刷新一次（accounts.list refreshUsage，跨进程限频，遵守 retry-after）再重读；状态 ok 且不过期时不刷新，刷新失败按原规则判断。',
         '过期但有界的额度数据只对存活守卫自己发起的接手生效（--quota-guard-takeover，由 route.py 校验调用方）；普通 plan/start 的未知额度规则不放宽。',
-        'restore_reminder 只提醒是否恢复权重，不影响选路、退出码和 launchable；first_in_window=true 时才需要转告用户。',
+        'restore_reminder 按基础 capacity_factors 判断（不受 temporary_capacity_factors 影响），只提醒是否恢复权重，不影响选路、退出码和 launchable；first_in_window=true 时才需要转告用户。',
     ]
 
 
@@ -78,6 +78,14 @@ def add_temporary_notice(plan, temporary):
         plan['temporary_chain'] = temporary
         if temporary['active']:
             plan['selection_reason'] = '临时链生效至 %s（UTC）：%s' % (
+                temporary['until'], plan['selection_reason'])
+
+
+def add_temporary_factors_notice(plan, temporary):
+    if temporary is not None:
+        plan['temporary_capacity_factors'] = temporary
+        if temporary['active']:
+            plan['selection_reason'] = '临时权重生效至 %s（UTC）：%s' % (
                 temporary['until'], plan['selection_reason'])
 
 
@@ -258,13 +266,13 @@ def build_report(result):
     return report
 
 
-def reminder_view(config, result, may_claim=True):
+def reminder_view(config, result, may_claim=True, *, now=None):
     """Independent of routing: whatever happens here changes no selection, exit code or launchable."""
     if not result.get('snapshot'):
         return None
     try:
-        pol = quota.validate_policy(config['quota_policy'])
-        view = quota.reminder_for_output(pol, result['snapshot'], int(time.time() * 1000),
+        pol = quota.validate_policy(config['quota_policy'], now=now)
+        view = quota.reminder_for_output(pol, result['snapshot'], int((time.time() if now is None else now) * 1000),
                                          caller_may_claim if may_claim else (lambda: False))
         if view.get('resets_at_ms'):
             view['resets_at'] = iso(view['resets_at_ms'])
@@ -335,6 +343,7 @@ def evaluate(config, kind, complexity, args, *, now=None):
     plan['selection_basis'] = ('explicit_profile' if args.profile else
                                'quota_first_selection' if result['policy_enabled'] else 'fixed_primary')
     plan['selection_reason'] = sel['reason']
+    add_temporary_factors_notice(plan, result.get('temporary_capacity_factors'))
     add_temporary_notice(plan, temporary)
     plan['warnings'] = sel['warnings']
     picked = next((c for c in result['candidates'] if c['profile'] == plan['profile']), None)
@@ -343,7 +352,7 @@ def evaluate(config, kind, complexity, args, *, now=None):
     plan['fast_mode'] = fast_decision(config, plan, result)
     plan['warnings'] = plan['warnings'] + guard_warnings(config, plan, result)
     report = build_report(result)
-    report['restore_reminder'] = reminder_view(config, result, not getattr(args, 'preview', False))
+    report['restore_reminder'] = reminder_view(config, result, not getattr(args, 'preview', False), now=now)
     return plan, report, sel
 
 
